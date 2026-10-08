@@ -19,9 +19,9 @@ import {
   tryStreamAnyRouterCc,
 } from "./claude-code.js";
 import { buildCodexRequestBody, createCodexMetadata, getCodexResponsesUrl, tryStreamAnyRouterCodex } from "./codex.js";
-import { loadSourceProvider } from "./config.js";
+import { getAccountForProvider, loadSourceProvider } from "./config.js";
 import { writeDebugFile } from "./http.js";
-import { API_ID, CONFIG_PATH, type Json, PROVIDER_NAME } from "./types.js";
+import { API_ID, CONFIG_PATH, type Json, type LoadedProvider, type LoadedProviderAccount, PROVIDER_NAME } from "./types.js";
 import { createEmptyUsage, getStreamMode, isCodexModel, mapReasoningEffort, resetOutputState } from "./utils.js";
 
 function streamAnyRouterCc(model: Model<Api>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
@@ -40,7 +40,8 @@ function streamAnyRouterCc(model: Model<Api>, context: Context, options?: Simple
 
     try {
       const source = loadSourceProvider();
-      const apiKey = options?.apiKey || source.apiKey;
+      const account = getAccountForProvider(source, model.provider);
+      const apiKey = options?.apiKey || account.apiKey;
       const sessionId = options?.sessionId || randomUUID();
 
       const configuredModel = source.models.find((item) => item.id === model.id);
@@ -53,14 +54,14 @@ function streamAnyRouterCc(model: Model<Api>, context: Context, options?: Simple
           if (replaced !== undefined) codexBody = replaced as Json;
         }
         stream.push({ type: "start", partial: output });
-        await tryStreamAnyRouterCodex(getCodexResponsesUrl(source.baseUrl), codexBody, apiKey, model, output, stream, sessionId, metadata, options);
+        await tryStreamAnyRouterCodex(getCodexResponsesUrl(account.baseUrl), codexBody, apiKey, model, output, stream, sessionId, metadata, options);
         if (options?.signal?.aborted) throw new Error("Request was aborted");
         stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse" | "deferred", message: output });
         stream.end();
         return;
       }
 
-      const url = `${source.baseUrl.replace(/\/$/, "")}/v1/messages?beta=true`;
+      const url = `${account.baseUrl.replace(/\/$/, "")}/v1/messages?beta=true`;
       let requestBody: Json = {
         model: model.id,
         messages: convertMessages(context.messages),
@@ -132,32 +133,43 @@ function streamAnyRouterCc(model: Model<Api>, context: Context, options?: Simple
   return stream;
 }
 
+function toProviderModels(source: LoadedProvider) {
+  return source.models.map((model) => ({
+    id: model.id,
+    name: model.name ? `${model.name} (AnyRouter)` : `${model.id} (AnyRouter)`,
+    api: API_ID,
+    reasoning: model.reasoning ?? true,
+    thinkingLevelMap:
+      (model.reasoning ?? true) ? { off: "off", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } : undefined,
+    input: model.input ?? ["text"],
+    cost: {
+      input: model.cost?.input ?? 0,
+      output: model.cost?.output ?? 0,
+      cacheRead: model.cost?.cacheRead ?? 0,
+      cacheWrite: model.cost?.cacheWrite ?? 0,
+    },
+    contextWindow: model.contextWindow ?? 200000,
+    maxTokens: model.maxTokens ?? 32000,
+  }));
+}
+
+function registerAccountProvider(pi: ExtensionAPI, source: LoadedProvider, account: LoadedProviderAccount) {
+  pi.registerProvider(account.providerName, {
+    name: account.providerName === PROVIDER_NAME ? "AnyRouter" : `AnyRouter (${account.id})`,
+    baseUrl: account.baseUrl,
+    apiKey: account.apiKey,
+    api: API_ID,
+    models: toProviderModels(source),
+    streamSimple: streamAnyRouterCc,
+  });
+}
+
 export default function (pi: ExtensionAPI) {
   try {
     const source = loadSourceProvider();
-    pi.registerProvider(PROVIDER_NAME, {
-      baseUrl: source.baseUrl,
-      apiKey: source.apiKey,
-      api: API_ID,
-      models: source.models.map((model) => ({
-        id: model.id,
-        name: model.name ? `${model.name} (AnyRouter)` : `${model.id} (AnyRouter)`,
-        api: API_ID,
-        reasoning: model.reasoning ?? true,
-        thinkingLevelMap:
-          (model.reasoning ?? true) ? { off: "off", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } : undefined,
-        input: model.input ?? ["text"],
-        cost: {
-          input: model.cost?.input ?? 0,
-          output: model.cost?.output ?? 0,
-          cacheRead: model.cost?.cacheRead ?? 0,
-          cacheWrite: model.cost?.cacheWrite ?? 0,
-        },
-        contextWindow: model.contextWindow ?? 200000,
-        maxTokens: model.maxTokens ?? 32000,
-      })),
-      streamSimple: streamAnyRouterCc,
-    });
+    for (const account of Object.values(source.accounts)) {
+      registerAccountProvider(pi, source, account);
+    }
   } catch (error) {
     console.error(`[anyrouter] Failed to register provider: ${error instanceof Error ? error.message : String(error)}`);
     console.error(`[anyrouter] Config path: ${CONFIG_PATH}`);

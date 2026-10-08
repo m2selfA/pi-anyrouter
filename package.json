@@ -38,7 +38,7 @@
     "lint:fix": "biome check --write src/",
     "format": "biome format --write src/",
     "check": "tsc --noEmit && biome check src/",
-    "test": "tsx --test tests/protocol.test.ts",
+    "test": "tsx --test tests/protocol.test.ts tests/config.test.ts",
     "pack:dry-run": "npm pack --dry-run"
   },
   "dependencies": {

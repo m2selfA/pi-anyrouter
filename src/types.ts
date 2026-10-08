@@ -19,10 +19,35 @@ export type ProviderModelConfig = {
   maxTokens?: number;
 };
 
+export type ProviderAccountConfig = {
+  /** Literal key content for this named account. */
+  apiKey?: string;
+  /** Environment variable name containing this account's key. */
+  apiKeyEnv?: string;
+  baseUrl?: string;
+};
+
 export type ProviderConfigFile = {
   baseUrl?: string;
   apiKey?: string;
+  defaultAccount?: string;
+  accounts?: Record<string, ProviderAccountConfig>;
   models?: ProviderModelConfig[];
+};
+
+export type LoadedProviderAccount = {
+  id: string;
+  providerName: string;
+  baseUrl: string;
+  apiKey: string;
+};
+
+export type LoadedProvider = {
+  baseUrl: string;
+  apiKey: string;
+  defaultAccount: string;
+  accounts: Record<string, LoadedProviderAccount>;
+  models: ProviderModelConfig[];
 };
 
 // ── Constants ───────────────────────────────────────────────────────────────

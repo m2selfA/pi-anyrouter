@@ -125,6 +125,38 @@ Example:
 }
 ```
 
+### Multiple accounts
+
+To expose more than one AnyRouter key at the same time, define named accounts. Each account is registered as a separate Pi provider, so account selection is session-local through `/model` rather than a process-global switch:
+
+```json
+{
+  "baseUrl": "https://anyrouter.top",
+  "defaultAccount": "personal",
+  "accounts": {
+    "personal": {
+      "apiKeyEnv": "ANYROUTER_PERSONAL_KEY"
+    },
+    "lab": {
+      "apiKey": "PASTE_LAB_KEY_CONTENT_HERE"
+    }
+  },
+  "models": [
+    {
+      "id": "claude-opus-4-8",
+      "reasoning": true,
+      "input": ["text"]
+    }
+  ]
+}
+```
+
+Set `ANYROUTER_PERSONAL_KEY` in the environment. The `lab` entry demonstrates putting the literal key content directly in the configuration file; replace `PASTE_LAB_KEY_CONTENT_HERE` with the real key. `apiKeyEnv` is the unambiguous environment-variable form. An account may optionally define its own `baseUrl`.
+
+The default account keeps the existing provider name `anyrouter`; other accounts use `anyrouter-<account-id>`, for example `anyrouter-lab`. Select them from `/model` or with `pi --model anyrouter-lab/claude-opus-4-8`. `PI_ANYROUTER_CC_API_KEY` remains a compatibility override for the default account only when `accounts` is configured.
+
+Account rotation and automatic failover are intentionally not enabled: switching after a streamed response or tool call starts would be unsafe and could duplicate requests.
+
 Add the GPT model exposed through AnyRouter's Claude Code/Anthropic Messages route as another entry:
 
 ```json
@@ -150,11 +182,12 @@ You can also override config values with environment variables:
 
 Notes:
 
-- `apiKey` can be a literal key or an environment variable name.
+- For named accounts, `apiKey` is literal key content and `apiKeyEnv` names the environment variable containing the key. The legacy root `apiKey` continues accepting literal values or environment-variable names for compatibility.
 - shell-command values like `"!command"` are intentionally not supported.
 - this package reads `~/.pi/agent/anyrouter.json` by default rather than `models.json`.
 - `PI_ANYROUTER_CC_STREAM_MODE=auto` tries real SSE streaming first and falls back to the old non-stream JSON path if streaming fails before any content arrives.
 - `PI_ANYROUTER_CC_STREAM_MODE=force` uses SSE only; `PI_ANYROUTER_CC_STREAM_MODE=off` disables SSE.
+- In a multi-account config, `defaultAccount` is required when more than one account is present; root `apiKey` and `accounts` cannot be used together.
 
 ## Use
 
@@ -169,6 +202,7 @@ Choose a configured model, for example:
 
 - `anyrouter / claude-opus-4-8`
 - `anyrouter / gpt-5.6-sol`
+- `anyrouter-lab / claude-opus-4-8`
 - `anyrouter / gpt-6-astra-cc-format`
 
 Or run directly:
