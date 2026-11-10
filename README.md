@@ -106,6 +106,13 @@ Example:
 {
   "baseUrl": "https://anyrouter.top",
   "apiKey": "YOUR_ANYROUTER_KEY_OR_ENV_NAME",
+  "retry": {
+    "maxRetries": 10,
+    "initialDelayMs": 1000,
+    "maxDelayMs": 30000,
+    "backoffMultiplier": 2,
+    "jitter": true
+  },
   "models": [
     {
       "id": "claude-opus-4-8",
@@ -124,6 +131,38 @@ Example:
   ]
 }
 ```
+
+### Automatic retries
+
+The optional root `retry` object applies to every account and to Claude SSE, Claude JSON and Codex SSE. It is re-read at the start of each model request, so retry-only changes apply to the next request without `/reload`. Registration changes such as accounts/models still require `/reload`.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `maxRetries` | `10` | Extra attempts after the first request; `10` permits at most 11 attempts per transport. Set `0` to disable. Integer, 0–1000. |
+| `initialDelayMs` | `1000` | First backoff delay before jitter. Integer, 0–300000. |
+| `maxDelayMs` | `30000` | Maximum wait between attempts. Integer, 0–300000; at least `initialDelayMs`. |
+| `backoffMultiplier` | `2` | Delay multiplier after each failure, 1–10. Set `1` for fixed intervals. |
+| `jitter` | `true` | Randomize each backoff to 50–100% of its computed value to spread concurrent requests. |
+
+For a fixed two-second interval with more opportunities to get through, merge this into your existing configuration:
+
+```json
+{
+  "retry": {
+    "maxRetries": 30,
+    "initialDelayMs": 2000,
+    "maxDelayMs": 2000,
+    "backoffMultiplier": 1,
+    "jitter": false
+  }
+}
+```
+
+This allows 31 attempts, with up to 60 seconds of backoff plus the time spent waiting for each request. The policy bounds attempts and backoff; it does not impose a per-attempt or overall timeout. Pi's abort signal cancels both requests and backoff waits.
+
+Retries cover HTTP `408`, `409`, `429`, `500`, `502`, `503`, `504`, `520`–`524`, `529`, fetch transport failures, interrupted response bodies, prematurely ended SSE, and structured transient SSE errors (such as `overloaded_error`). Authentication/invalid-request errors, malformed SSE and callback errors are returned immediately. Once any text, thinking or tool-call block has been emitted, the request is never replayed automatically. The same account, payload and session identifiers are used for all attempts; no account rotation occurs. An upstream request can still have been processed before a connection failure, so retries do not guarantee exactly-once upstream generation or billing.
+
+`Retry-After` (seconds or HTTP date) and `retry-after-ms` are honored as minimum waits. If the server asks for a delay above `maxDelayMs`, the error is returned without retrying early. Configuration values are validated; unknown options and invalid values produce a configuration error. `PI_ANYROUTER_CC_MAX_RETRIES` takes precedence over `retry.maxRetries`.
 
 ### Multiple accounts
 
@@ -177,7 +216,7 @@ You can also override config values with environment variables:
 - `PI_ANYROUTER_CC_CONFIG`
 - `PI_ANYROUTER_CC_BASE_URL`
 - `PI_ANYROUTER_CC_API_KEY`
-- `PI_ANYROUTER_CC_MAX_RETRIES` (default: `10`)
+- `PI_ANYROUTER_CC_MAX_RETRIES` (overrides `retry.maxRetries`; default: `10`)
 - `PI_ANYROUTER_CC_STREAM_MODE` (default: `force`)
 
 Notes:
@@ -185,7 +224,7 @@ Notes:
 - For named accounts, `apiKey` is literal key content and `apiKeyEnv` names the environment variable containing the key. The legacy root `apiKey` continues accepting literal values or environment-variable names for compatibility.
 - shell-command values like `"!command"` are intentionally not supported.
 - this package reads `~/.pi/agent/anyrouter.json` by default rather than `models.json`.
-- `PI_ANYROUTER_CC_STREAM_MODE=auto` tries real SSE streaming first and falls back to the old non-stream JSON path if streaming fails before any content arrives.
+- `PI_ANYROUTER_CC_STREAM_MODE=auto` tries SSE first and falls back to JSON only when the successful HTTP response has a non-SSE content type and no content was emitted. HTTP errors, exhausted retries, SSE errors and cancellation do not trigger a fresh JSON retry budget.
 - `PI_ANYROUTER_CC_STREAM_MODE=force` uses SSE only; `PI_ANYROUTER_CC_STREAM_MODE=off` disables SSE.
 - In a multi-account config, `defaultAccount` is required when more than one account is present; root `apiKey` and `accounts` cannot be used together.
 
@@ -231,7 +270,7 @@ Default debug output directory:
 
 - `.pi/anyrouter-cc-debug/`
 
-If AnyRouter intermittently returns `HTTP 520` / `Origin Error`, this package retries transient upstream failures automatically with exponential backoff. You can tune the retry count with `PI_ANYROUTER_CC_MAX_RETRIES`.
+Transient failures are retried according to the `retry` settings above. Each retry prints its number and delay to stderr; with debug enabled, a `phase: "retry"` record is also saved. Exhaustion returns a Pi error event with the final HTTP status and total attempts; it is not converted into a successful assistant text reply.
 
 The runtime uses SSE by default (`PI_ANYROUTER_CC_STREAM_MODE=force`). AnyRouter's Claude Code route currently rejects sparse tool declarations; the adapter preserves configured Pi tools and adds compatibility schemas until four Claude-style tools are present. For troubleshooting, you can force old behavior with:
 

@@ -21,6 +21,7 @@ import {
 import { buildCodexRequestBody, createCodexMetadata, getCodexResponsesUrl, tryStreamAnyRouterCodex } from "./codex.js";
 import { getAccountForProvider, loadSourceProvider } from "./config.js";
 import { writeDebugFile } from "./http.js";
+import { UnsupportedStreamResponseError } from "./retry.js";
 import { API_ID, CONFIG_PATH, type Json, type LoadedProvider, type LoadedProviderAccount, PROVIDER_NAME } from "./types.js";
 import { createEmptyUsage, getStreamMode, isCodexModel, mapReasoningEffort, resetOutputState } from "./utils.js";
 
@@ -54,7 +55,18 @@ function streamAnyRouterCc(model: Model<Api>, context: Context, options?: Simple
           if (replaced !== undefined) codexBody = replaced as Json;
         }
         stream.push({ type: "start", partial: output });
-        await tryStreamAnyRouterCodex(getCodexResponsesUrl(account.baseUrl), codexBody, apiKey, model, output, stream, sessionId, metadata, options);
+        await tryStreamAnyRouterCodex(
+          getCodexResponsesUrl(account.baseUrl),
+          codexBody,
+          apiKey,
+          model,
+          output,
+          stream,
+          sessionId,
+          metadata,
+          options,
+          source.retry,
+        );
         if (options?.signal?.aborted) throw new Error("Request was aborted");
         stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse" | "deferred", message: output });
         stream.end();
@@ -88,24 +100,14 @@ function streamAnyRouterCc(model: Model<Api>, context: Context, options?: Simple
       const streamMode = getStreamMode();
       if (streamMode !== "off") {
         try {
-          await tryStreamAnyRouterCc(url, requestBody, apiKey, model, output, stream, sessionId, options);
+          await tryStreamAnyRouterCc(url, requestBody, apiKey, model, output, stream, sessionId, options, source.retry);
           if (options?.signal?.aborted) throw new Error("Request was aborted");
           stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse" | "deferred", message: output });
           stream.end();
           return;
         } catch (streamError) {
-          if (streamMode === "force" || output.content.length > 0) {
-            const errText = `[anyrouter] ${streamError instanceof Error ? streamError.message : String(streamError)}`;
-            const contentIndex = output.content.length;
-            output.content.push({ type: "text", text: errText } as any);
-            output.stopReason = "stop";
-            output.errorMessage = errText;
-            stream.push({ type: "text_start", contentIndex, partial: output });
-            stream.push({ type: "text_delta", contentIndex, delta: errText, partial: output });
-            stream.push({ type: "text_end", contentIndex, content: errText, partial: output });
-            stream.push({ type: "done", reason: "stop", message: output });
-            stream.end();
-            return;
+          if (streamMode === "force" || output.content.length > 0 || options?.signal?.aborted || !(streamError instanceof UnsupportedStreamResponseError)) {
+            throw streamError;
           }
           writeDebugFile("error", model.id, undefined, {
             phase: "stream-fallback",
@@ -115,7 +117,7 @@ function streamAnyRouterCc(model: Model<Api>, context: Context, options?: Simple
         }
       }
 
-      const response = await postJson(url, requestBody, apiKey, model.id, sessionId, model, options);
+      const response = await postJson(url, requestBody, apiKey, model.id, sessionId, model, options, source.retry);
       applyJsonResponseToOutput(response, output, stream, model);
       stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse" | "deferred", message: output });
       stream.end();

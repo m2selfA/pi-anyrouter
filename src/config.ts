@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { resolveRetryConfig } from "./retry.js";
 import { CONFIG_PATH, type LoadedProvider, type LoadedProviderAccount, PROVIDER_NAME, type ProviderAccountConfig, type ProviderConfigFile } from "./types.js";
 
 const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -32,7 +33,7 @@ function resolveAccountKey(accountId: string, account: ProviderAccountConfig, ov
   if (apiKeyValue !== undefined && (typeof apiKeyValue !== "string" || !apiKeyValue.trim())) {
     throw new Error(`Account "${accountId}" has an invalid apiKey.`);
   }
-  if (apiKeyValue !== undefined && apiKeyValue.startsWith("!")) {
+  if (apiKeyValue?.startsWith("!")) {
     throw new Error(`Account "${accountId}" does not support shell-command apiKey values.`);
   }
   if (apiKeyEnv !== undefined && (typeof apiKeyEnv !== "string" || !apiKeyEnv.trim())) {
@@ -150,8 +151,10 @@ export function loadSourceProvider(configPath = CONFIG_PATH): LoadedProvider {
     accounts[defaultAccount] = buildAccount(defaultAccount, { apiKey: parsed.apiKey }, defaultAccount, sharedBaseUrl, baseUrlOverride, apiKeyOverride);
   }
 
+  const retry = resolveRetryConfig(parsed.retry);
   const selected = accounts[defaultAccount];
   return {
+    retry,
     baseUrl: selected.baseUrl,
     apiKey: selected.apiKey,
     defaultAccount,

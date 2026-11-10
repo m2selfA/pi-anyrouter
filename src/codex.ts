@@ -11,9 +11,20 @@ import {
   type Tool,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import { fetchWithProxy, nextSseChunk, parseSseEvent, redactHeaders, writeDebugFile } from "./http.js";
-import { CODEX_INSTALLATION_ID, CODEX_VERSION, type Json } from "./types.js";
-import { extractRequestId, mapReasoningEffort, sanitizeText, tryParseJson } from "./utils.js";
+import { nextSseChunk, parseSseEvent, redactHeaders, writeDebugFile } from "./http.js";
+import {
+  fetchForRetry,
+  HttpRequestError,
+  RetryableRequestError,
+  readResponseText,
+  readStreamChunk,
+  resolveRetryConfig,
+  UnsupportedStreamResponseError,
+  upstreamStreamError,
+  withRequestRetries,
+} from "./retry.js";
+import { CODEX_INSTALLATION_ID, CODEX_VERSION, type Json, type RetryConfig } from "./types.js";
+import { extractRequestId, mapReasoningEffort, resetOutputState, sanitizeText, tryParseJson } from "./utils.js";
 
 // ── URL ─────────────────────────────────────────────────────────────────────
 
@@ -205,10 +216,10 @@ function applyCodexSsePayload(payload: any, output: AssistantMessage, stream: As
   const type = payload?.type;
   if (!type || type === "response.in_progress" || type === "response.metadata") return;
   if (type === "error") {
-    throw new Error(payload.error?.message || payload.message || JSON.stringify(payload));
+    throw upstreamStreamError(payload.error || payload, payload.message || JSON.stringify(payload));
   }
   if (type === "response.failed") {
-    throw new Error(payload.response?.error?.message || "Codex response failed");
+    throw upstreamStreamError(payload.response?.error, "Codex response failed");
   }
 
   if (type === "response.created") {
@@ -287,35 +298,40 @@ async function consumeCodexStream(response: Response, output: AssistantMessage, 
   const decoder = new TextDecoder();
   let buffer = "";
   let terminal = false;
-  while (true) {
-    const { value, done } = await reader.read();
-    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-    let parsedChunk = nextSseChunk(buffer);
-    while (parsedChunk) {
-      buffer = parsedChunk.rest;
-      const event = parseSseEvent(parsedChunk.chunk);
+  try {
+    while (true) {
+      const { value, done } = await readStreamChunk(reader);
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      let parsedChunk = nextSseChunk(buffer);
+      while (parsedChunk) {
+        buffer = parsedChunk.rest;
+        const event = parseSseEvent(parsedChunk.chunk);
+        if (event.data && event.data !== "[DONE]") {
+          const payload = tryParseJson(event.data);
+          if (!payload) throw new Error(`invalid Codex SSE payload: ${event.data.slice(0, 200)}`);
+          applyCodexSsePayload(payload, output, stream, model, slots);
+          if (payload.type === "response.completed" || payload.type === "response.incomplete") terminal = true;
+        }
+        parsedChunk = nextSseChunk(buffer);
+      }
+      if (done) break;
+    }
+    const tail = buffer.trim();
+    if (tail) {
+      const event = parseSseEvent(tail);
       if (event.data && event.data !== "[DONE]") {
         const payload = tryParseJson(event.data);
         if (!payload) throw new Error(`invalid Codex SSE payload: ${event.data.slice(0, 200)}`);
         applyCodexSsePayload(payload, output, stream, model, slots);
         if (payload.type === "response.completed" || payload.type === "response.incomplete") terminal = true;
       }
-      parsedChunk = nextSseChunk(buffer);
     }
-    if (done) break;
+    if (!terminal) throw new RetryableRequestError("Codex stream ended before a terminal response event");
+    return response;
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  const tail = buffer.trim();
-  if (tail) {
-    const event = parseSseEvent(tail);
-    if (event.data && event.data !== "[DONE]") {
-      const payload = tryParseJson(event.data);
-      if (!payload) throw new Error(`invalid Codex SSE payload: ${event.data.slice(0, 200)}`);
-      applyCodexSsePayload(payload, output, stream, model, slots);
-      if (payload.type === "response.completed" || payload.type === "response.incomplete") terminal = true;
-    }
-  }
-  if (!terminal) throw new Error("Codex stream ended before a terminal response event");
-  return response;
 }
 
 // ── Streaming request ───────────────────────────────────────────────────────
@@ -330,34 +346,46 @@ export async function tryStreamAnyRouterCodex(
   sessionId: string,
   metadata: ReturnType<typeof createCodexMetadata>,
   options?: SimpleStreamOptions,
+  retry: RetryConfig = resolveRetryConfig(),
 ) {
-  const headers = createCodexHeaders(apiKey, sessionId, metadata);
-  writeDebugFile("request", model.id, undefined, { url, headers: redactHeaders(headers), body, transport: "codex-sse" });
+  return withRequestRetries(
+    retry,
+    async () => {
+      const headers = createCodexHeaders(apiKey, sessionId, metadata);
+      writeDebugFile("request", model.id, undefined, { url, headers: redactHeaders(headers), body, transport: "codex-sse" });
 
-  const response = await fetchWithProxy(url, { method: "POST", signal: options?.signal, headers, body: JSON.stringify(body) });
+      const response = await fetchForRetry(url, { method: "POST", signal: options?.signal, headers, body: JSON.stringify(body) });
 
-  if (!response.ok) {
-    const raw = await response.text();
-    const parsed = tryParseJson(raw) || { raw };
-    const requestId = extractRequestId(parsed, response.headers);
-    writeDebugFile("error", model.id, requestId, { status: response.status, requestId, body: parsed, raw, transport: "codex-sse" });
-    throw new Error(raw || `HTTP ${response.status}`);
-  }
+      if (!response.ok) {
+        const raw = await readResponseText(response);
+        const parsed = tryParseJson(raw) || { raw };
+        const requestId = extractRequestId(parsed, response.headers);
+        writeDebugFile("error", model.id, requestId, { status: response.status, requestId, body: parsed, raw, transport: "codex-sse" });
+        throw new HttpRequestError(response.status, raw, response.headers);
+      }
 
-  if (!(response.headers.get("content-type") || "").includes("text/event-stream")) {
-    throw new Error(`stream response was not SSE (content-type=${response.headers.get("content-type") || "<missing>"})`);
-  }
+      if (!(response.headers.get("content-type") || "").includes("text/event-stream")) {
+        await response.body?.cancel();
+        throw new UnsupportedStreamResponseError(`stream response was not SSE (content-type=${response.headers.get("content-type") || "<missing>"})`);
+      }
 
-  if (options?.onResponse) {
-    await options.onResponse({ status: response.status, headers: Object.fromEntries(response.headers.entries()) }, model);
-  }
+      try {
+        if (options?.onResponse) {
+          await options.onResponse({ status: response.status, headers: Object.fromEntries(response.headers.entries()) }, model);
+        }
 
-  const resp = await consumeCodexStream(response, output, stream, model);
-  writeDebugFile("response", model.id, resp.headers.get("x-oneapi-request-id") || undefined, {
-    status: resp.status,
-    responseId: output.responseId,
-    stopReason: output.stopReason,
-    usage: output.usage,
-    transport: "codex-sse",
-  });
+        const resp = await consumeCodexStream(response, output, stream, model);
+        writeDebugFile("response", model.id, resp.headers.get("x-oneapi-request-id") || undefined, {
+          status: resp.status,
+          responseId: output.responseId,
+          stopReason: output.stopReason,
+          usage: output.usage,
+          transport: "codex-sse",
+        });
+      } finally {
+        if (!response.body?.locked) await response.body?.cancel().catch(() => {});
+      }
+    },
+    { signal: options?.signal, canRetry: () => output.content.length === 0, onRetry: () => resetOutputState(output), modelId: model.id },
+  );
 }

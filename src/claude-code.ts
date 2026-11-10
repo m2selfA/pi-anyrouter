@@ -11,20 +11,41 @@ import type {
   Tool,
   ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import { fetchWithProxy, nextSseChunk, parseSseEvent, redactHeaders, writeDebugFile } from "./http.js";
+import { nextSseChunk, parseSseEvent, redactHeaders, writeDebugFile } from "./http.js";
+import {
+  fetchForRetry,
+  HttpRequestError,
+  RetryableRequestError,
+  readResponseText,
+  readStreamChunk,
+  resolveRetryConfig,
+  UnsupportedStreamResponseError,
+  upstreamStreamError,
+  withRequestRetries,
+} from "./retry.js";
 import {
   ANTHROPIC_BETA,
   CLAUDE_CODE_VERSION,
   CLAUDE_CODE_VERSION_BUILD,
   CLAUDE_DEVICE_ID,
   type Json,
+  type RetryConfig,
   STAINLESS_ARCH,
   STAINLESS_OS,
   STAINLESS_PACKAGE_VERSION,
   STAINLESS_RUNTIME,
   STAINLESS_RUNTIME_VERSION,
 } from "./types.js";
-import { extractRequestId, fromClaudeCodeName, mapStopReason, sanitizeText, toClaudeCodeName, tryParseJson, updateUsageFromAnthropic } from "./utils.js";
+import {
+  extractRequestId,
+  fromClaudeCodeName,
+  mapStopReason,
+  resetOutputState,
+  sanitizeText,
+  toClaudeCodeName,
+  tryParseJson,
+  updateUsageFromAnthropic,
+} from "./utils.js";
 
 // ── Message / tool conversion ───────────────────────────────────────────────
 
@@ -246,7 +267,7 @@ function applySsePayloadEvent(
   if (!payload?.type || payload.type === "ping" || payload.type === "message_stop") return;
 
   if (payload.type === "error") {
-    throw new Error(String(payload?.error?.message || payload?.error || payload?.message || JSON.stringify(payload)));
+    throw upstreamStreamError(payload.error, payload.message || JSON.stringify(payload));
   }
 
   if (payload.type === "message_start") {
@@ -371,36 +392,44 @@ async function consumeCcStream(response: Response, output: AssistantMessage, str
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let terminal = false;
+  try {
+    while (true) {
+      const { value, done } = await readStreamChunk(reader);
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
 
-  while (true) {
-    const { value, done } = await reader.read();
-    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-
-    let parsedChunk = nextSseChunk(buffer);
-    while (parsedChunk) {
-      buffer = parsedChunk.rest;
-      const event = parseSseEvent(parsedChunk.chunk);
-      if (event.data) {
-        const payload = tryParseJson(event.data);
-        if (!payload && event.data !== "[DONE]") throw new Error(`invalid SSE payload: ${event.data.slice(0, 200)}`);
-        if (payload) applySsePayloadEvent(payload, output, stream, model, blockIndexByEventIndex);
+      let parsedChunk = nextSseChunk(buffer);
+      while (parsedChunk) {
+        buffer = parsedChunk.rest;
+        const event = parseSseEvent(parsedChunk.chunk);
+        if (event.data) {
+          const payload = tryParseJson(event.data);
+          if (!payload && event.data !== "[DONE]") throw new Error(`invalid SSE payload: ${event.data.slice(0, 200)}`);
+          if (payload?.type === "message_stop") terminal = true;
+          if (payload) applySsePayloadEvent(payload, output, stream, model, blockIndexByEventIndex);
+        }
+        parsedChunk = nextSseChunk(buffer);
       }
-      parsedChunk = nextSseChunk(buffer);
+
+      if (done) break;
     }
 
-    if (done) break;
-  }
-
-  const tail = buffer.trim();
-  if (tail) {
-    const event = parseSseEvent(tail);
-    if (event.data && event.data !== "[DONE]") {
-      const payload = tryParseJson(event.data);
-      if (!payload) throw new Error(`invalid SSE payload: ${event.data.slice(0, 200)}`);
-      applySsePayloadEvent(payload, output, stream, model, blockIndexByEventIndex);
+    const tail = buffer.trim();
+    if (tail) {
+      const event = parseSseEvent(tail);
+      if (event.data && event.data !== "[DONE]") {
+        const payload = tryParseJson(event.data);
+        if (!payload) throw new Error(`invalid SSE payload: ${event.data.slice(0, 200)}`);
+        if (payload.type === "message_stop") terminal = true;
+        applySsePayloadEvent(payload, output, stream, model, blockIndexByEventIndex);
+      }
     }
+    if (!terminal) throw new RetryableRequestError("Stream ended before message_stop");
+    return response;
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  return response;
 }
 
 // ── Streaming request ───────────────────────────────────────────────────────
@@ -414,82 +443,109 @@ export async function tryStreamAnyRouterCc(
   stream: AssistantMessageEventStream,
   sessionId: string,
   options?: SimpleStreamOptions,
+  retry: RetryConfig = resolveRetryConfig(),
 ) {
-  const requestBody = { ...body, stream: true };
-  const headers = getClaudeCodeHeaders(apiKey, 0, sessionId);
-  writeDebugFile("request", model.id, undefined, { url, headers: redactHeaders(headers), body: requestBody, transport: "sse" });
+  return withRequestRetries(
+    retry,
+    async (attempt) => {
+      const requestBody = { ...body, stream: true };
+      const headers = getClaudeCodeHeaders(apiKey, attempt, sessionId);
+      writeDebugFile("request", model.id, undefined, { url, headers: redactHeaders(headers), body: requestBody, transport: "sse" });
 
-  const response = await fetchWithProxy(url, { method: "POST", signal: options?.signal, headers, body: JSON.stringify(requestBody) });
+      const response = await fetchForRetry(url, { method: "POST", signal: options?.signal, headers, body: JSON.stringify(requestBody) });
 
-  if (!response.ok) {
-    const raw = await response.text();
-    const parsed = tryParseJson(raw) || { raw };
-    const requestId = extractRequestId(parsed, response.headers);
-    writeDebugFile("error", model.id, requestId, {
-      status: response.status,
-      statusText: response.statusText,
-      requestId,
-      headers: Object.fromEntries(response.headers.entries()),
-      body: parsed,
-      raw,
-      transport: "sse",
-    });
-    throw new Error(raw || `HTTP ${response.status}`);
-  }
+      if (!response.ok) {
+        const raw = await readResponseText(response);
+        const parsed = tryParseJson(raw) || { raw };
+        const requestId = extractRequestId(parsed, response.headers);
+        writeDebugFile("error", model.id, requestId, {
+          status: response.status,
+          statusText: response.statusText,
+          requestId,
+          headers: Object.fromEntries(response.headers.entries()),
+          body: parsed,
+          raw,
+          transport: "sse",
+        });
+        throw new HttpRequestError(response.status, raw, response.headers);
+      }
 
-  const contentType = response.headers.get("content-type") || "";
-  if (!contentType.includes("text/event-stream")) {
-    throw new Error(`stream response was not SSE (content-type=${contentType || "<missing>"})`);
-  }
+      const contentType = response.headers.get("content-type") || "";
+      if (!contentType.includes("text/event-stream")) {
+        await response.body?.cancel();
+        throw new UnsupportedStreamResponseError(`stream response was not SSE (content-type=${contentType || "<missing>"})`);
+      }
 
-  if (options?.onResponse) {
-    await options.onResponse({ status: response.status, headers: Object.fromEntries(response.headers.entries()) }, model);
-  }
+      try {
+        if (options?.onResponse) {
+          await options.onResponse({ status: response.status, headers: Object.fromEntries(response.headers.entries()) }, model);
+        }
 
-  const resp = await consumeCcStream(response, output, stream, model);
-  writeDebugFile("response", model.id, resp.headers.get("x-oneapi-request-id") || undefined, {
-    status: resp.status,
-    statusText: resp.statusText,
-    headers: Object.fromEntries(resp.headers.entries()),
-    body: {
-      responseId: output.responseId,
-      stopReason: output.stopReason,
-      usage: output.usage,
-      contentBlocks: output.content.length,
+        const resp = await consumeCcStream(response, output, stream, model);
+        writeDebugFile("response", model.id, resp.headers.get("x-oneapi-request-id") || undefined, {
+          status: resp.status,
+          statusText: resp.statusText,
+          headers: Object.fromEntries(resp.headers.entries()),
+          body: {
+            responseId: output.responseId,
+            stopReason: output.stopReason,
+            usage: output.usage,
+            contentBlocks: output.content.length,
+          },
+          transport: "sse",
+        });
+      } finally {
+        if (!response.body?.locked) await response.body?.cancel().catch(() => {});
+      }
     },
-    transport: "sse",
-  });
+    { signal: options?.signal, canRetry: () => output.content.length === 0, onRetry: () => resetOutputState(output), modelId: model.id },
+  );
 }
 
 // ── JSON request ────────────────────────────────────────────────────────────
 
-export async function postJson(url: string, body: Json, apiKey: string, modelId: string, sessionId: string, model: Model<Api>, options?: SimpleStreamOptions) {
-  const headers = getClaudeCodeHeaders(apiKey, 0, sessionId);
-  writeDebugFile("request", modelId, undefined, { url, headers: redactHeaders(headers), body });
+export async function postJson(
+  url: string,
+  body: Json,
+  apiKey: string,
+  modelId: string,
+  sessionId: string,
+  model: Model<Api>,
+  options?: SimpleStreamOptions,
+  retry: RetryConfig = resolveRetryConfig(),
+) {
+  return withRequestRetries(
+    retry,
+    async (attempt) => {
+      const headers = getClaudeCodeHeaders(apiKey, attempt, sessionId);
+      writeDebugFile("request", modelId, undefined, { url, headers: redactHeaders(headers), body });
 
-  const response = await fetchWithProxy(url, { method: "POST", signal: options?.signal, headers, body: JSON.stringify(body) });
-  const text = await response.text();
-  let parsed: any = {};
-  try {
-    parsed = text ? JSON.parse(text) : {};
-  } catch {
-    parsed = { raw: text };
-  }
-  const requestId = parsed?.error?.message?.match(/request id:\s*([^)]+)/i)?.[1] || response.headers.get("x-oneapi-request-id") || undefined;
+      const response = await fetchForRetry(url, { method: "POST", signal: options?.signal, headers, body: JSON.stringify(body) });
+      const text = await readResponseText(response);
+      let parsed: any = {};
+      try {
+        parsed = text ? JSON.parse(text) : {};
+      } catch {
+        parsed = { raw: text };
+      }
+      const requestId = parsed?.error?.message?.match(/request id:\s*([^)]+)/i)?.[1] || response.headers.get("x-oneapi-request-id") || undefined;
 
-  writeDebugFile(response.ok ? "response" : "error", modelId, requestId, {
-    status: response.status,
-    statusText: response.statusText,
-    requestId,
-    headers: Object.fromEntries(response.headers.entries()),
-    body: parsed,
-    raw: text,
-  });
+      writeDebugFile(response.ok ? "response" : "error", modelId, requestId, {
+        status: response.status,
+        statusText: response.statusText,
+        requestId,
+        headers: Object.fromEntries(response.headers.entries()),
+        body: parsed,
+        raw: text,
+      });
 
-  if (!response.ok) throw new Error(text || `HTTP ${response.status}`);
+      if (!response.ok) throw new HttpRequestError(response.status, text, response.headers);
 
-  if (options?.onResponse) {
-    await options.onResponse({ status: response.status, headers: Object.fromEntries(response.headers.entries()) }, model);
-  }
-  return parsed;
+      if (options?.onResponse) {
+        await options.onResponse({ status: response.status, headers: Object.fromEntries(response.headers.entries()) }, model);
+      }
+      return parsed;
+    },
+    { signal: options?.signal, modelId },
+  );
 }

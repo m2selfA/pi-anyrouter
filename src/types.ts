@@ -27,7 +27,16 @@ export type ProviderAccountConfig = {
   baseUrl?: string;
 };
 
+export type RetryConfig = {
+  maxRetries: number;
+  initialDelayMs: number;
+  maxDelayMs: number;
+  backoffMultiplier: number;
+  jitter: boolean;
+};
+
 export type ProviderConfigFile = {
+  retry?: Partial<RetryConfig>;
   baseUrl?: string;
   apiKey?: string;
   defaultAccount?: string;
@@ -43,6 +52,7 @@ export type LoadedProviderAccount = {
 };
 
 export type LoadedProvider = {
+  retry: RetryConfig;
   baseUrl: string;
   apiKey: string;
   defaultAccount: string;
