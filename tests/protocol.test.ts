@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { convertMessages, ensureClaudeCodeTools, getClaudeCodeHeaders } from "../src/claude-code.js";
-import { nextSseChunk, parseSseEvent } from "../src/http.js";
+import { iterateSseEvents } from "../src/sse.js";
 import { isCodexModel } from "../src/utils.js";
 
 test("normalizes a plain user message as Claude Code does", () => {
@@ -48,25 +48,22 @@ test("routes gpt-6-astra-cc-format through the Claude Code messages adapter", ()
   assert.equal(isCodexModel("gpt-5.6-sol", "anthropic-messages"), false);
 });
 
-test("parses SSE frames when boundaries split through event data", () => {
-  const input =
-    'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"hel\\nlo"}}\n\nevent: message_stop\ndata: {}\n\n';
-  let buffer = "";
-  const events: ReturnType<typeof parseSseEvent>[] = [];
-  for (const chunk of [input.slice(0, 7), input.slice(7, 29), input.slice(29, 61), input.slice(61)]) {
-    buffer += chunk;
-    let frame = nextSseChunk(buffer);
-    while (frame) {
-      events.push(parseSseEvent(frame.chunk));
-      buffer = frame.rest;
-      frame = nextSseChunk(buffer);
-    }
-  }
-  assert.deepEqual(
-    events.map((event) => event.event),
-    ["content_block_delta", "message_stop"],
+test("decodes fragmented UTF-8 SSE frames, multiline data, and an unterminated tail", async () => {
+  const input = new TextEncoder().encode(
+    ": heartbeat\r\n\r\nevent: content_block_delta\r\ndata: 你好🙂\r\ndata: second line\r\n\r\ndata: [DONE]\n\nevent: message_stop\ndata: {}",
   );
-  assert.match(events[0].data, /hel/);
-  assert.equal(buffer, "");
-  assert.equal(parseSseEvent('event: error\ndata: {"type":"error","error":{"message":"boom"}}').event, "error");
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let i = 0; i < input.length; i++) controller.enqueue(input.subarray(i, i + 1));
+      controller.close();
+    },
+  });
+  const events = [];
+  for await (const event of iterateSseEvents(body)) events.push(event);
+  assert.deepEqual(events, [
+    { event: "content_block_delta", data: "你好🙂\nsecond line" },
+    { event: "message", data: "[DONE]" },
+    { event: "message_stop", data: "{}" },
+  ]);
+  assert.equal(body.locked, false);
 });

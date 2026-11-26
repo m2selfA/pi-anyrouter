@@ -11,18 +11,18 @@ import type {
   Tool,
   ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import { nextSseChunk, parseSseEvent, redactHeaders, writeDebugFile } from "./http.js";
+import { redactHeaders, writeDebugFile } from "./http.js";
 import {
   fetchForRetry,
   HttpRequestError,
   RetryableRequestError,
   readResponseText,
-  readStreamChunk,
   resolveRetryConfig,
   UnsupportedStreamResponseError,
   upstreamStreamError,
   withRequestRetries,
 } from "./retry.js";
+import { iterateSseEvents } from "./sse.js";
 import {
   ANTHROPIC_BETA,
   CLAUDE_CODE_VERSION,
@@ -389,47 +389,16 @@ function applySsePayloadEvent(
 async function consumeCcStream(response: Response, output: AssistantMessage, stream: AssistantMessageEventStream, model: Model<Api>) {
   if (!response.body) throw new Error("stream response body missing");
   const blockIndexByEventIndex = new Map<number, number>();
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
   let terminal = false;
-  try {
-    while (true) {
-      const { value, done } = await readStreamChunk(reader);
-      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-
-      let parsedChunk = nextSseChunk(buffer);
-      while (parsedChunk) {
-        buffer = parsedChunk.rest;
-        const event = parseSseEvent(parsedChunk.chunk);
-        if (event.data) {
-          const payload = tryParseJson(event.data);
-          if (!payload && event.data !== "[DONE]") throw new Error(`invalid SSE payload: ${event.data.slice(0, 200)}`);
-          if (payload?.type === "message_stop") terminal = true;
-          if (payload) applySsePayloadEvent(payload, output, stream, model, blockIndexByEventIndex);
-        }
-        parsedChunk = nextSseChunk(buffer);
-      }
-
-      if (done) break;
-    }
-
-    const tail = buffer.trim();
-    if (tail) {
-      const event = parseSseEvent(tail);
-      if (event.data && event.data !== "[DONE]") {
-        const payload = tryParseJson(event.data);
-        if (!payload) throw new Error(`invalid SSE payload: ${event.data.slice(0, 200)}`);
-        if (payload.type === "message_stop") terminal = true;
-        applySsePayloadEvent(payload, output, stream, model, blockIndexByEventIndex);
-      }
-    }
-    if (!terminal) throw new RetryableRequestError("Stream ended before message_stop");
-    return response;
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
+  for await (const { data } of iterateSseEvents(response.body)) {
+    if (data === "[DONE]") continue;
+    const payload = tryParseJson(data);
+    if (!payload) throw new Error(`invalid SSE payload: ${data.slice(0, 200)}`);
+    if (payload.type === "message_stop") terminal = true;
+    applySsePayloadEvent(payload, output, stream, model, blockIndexByEventIndex);
   }
+  if (!terminal) throw new RetryableRequestError("Stream ended before message_stop");
+  return response;
 }
 
 // ── Streaming request ───────────────────────────────────────────────────────

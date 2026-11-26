@@ -296,6 +296,26 @@ for (const id of ["claude-test", "gpt-test"]) test(`${id}: reader transport erro
   assert.equal(body?.locked, false);
 });
 
+for (const id of ["claude-test", "gpt-test"]) test(`${id}: malformed SSE cancels and unlocks without retrying`, async (t) => {
+  configure("auto");
+  let attempts = 0;
+  let cancellations = 0;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode("data: {invalid}\n\n")); },
+    cancel() { cancellations++; throw new Error("fixture cancel failed"); },
+  });
+  t.mock.method(globalThis, "fetch", async () => {
+    attempts++;
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  });
+  const { events, output } = await run(id);
+  assert.equal(attempts, 1);
+  assert.deepEqual(terminalTypes(events), ["error"]);
+  assert.match(output.errorMessage, id.startsWith("gpt") ? /invalid Codex SSE payload/ : /invalid SSE payload/);
+  assert.equal(cancellations, 1);
+  assert.equal(body.locked, false);
+});
+
 test("JSON response body interrupted before output retries", async (t) => {
   configure("off");
   let attempts = 0;
@@ -323,7 +343,7 @@ test("jitter lower bound matches the documented delay range", async (t) => {
   assert.deepEqual(waits, [50]);
 });
 
-test("real local HTTP roundtrip: 502 then SSE succeeds with stable request body", async () => {
+for (const id of ["claude-test", "gpt-test"]) test(`${id}: real local HTTP roundtrip: 502 then SSE succeeds with stable request body`, async () => {
   configure();
   const requests: string[] = [];
   const server = createServer(async (request, response) => {
@@ -331,7 +351,13 @@ test("real local HTTP roundtrip: 502 then SSE succeeds with stable request body"
     for await (const chunk of request) chunks.push(chunk);
     requests.push(Buffer.concat(chunks).toString());
     if (requests.length === 1) { response.writeHead(502); response.end("capacity busy"); }
-    else { response.writeHead(200, { "content-type": "text/event-stream" }); response.end(claudeStart + claudeContent + claudeEnd); }
+    else {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      const sse = id.startsWith("gpt")
+        ? codexContent.replace('"OK"', '"你🙂"') + "data: [DONE]\n\n" + frame({ type: "response.completed", response: { id: "response-ok" } }).trimEnd()
+        : claudeStart + claudeContent.replace('"OK"', '"你🙂"') + "data: [DONE]\n\n" + claudeEnd.trimEnd();
+      response.end(sse.replaceAll("\n", "\r\n"));
+    }
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
@@ -340,11 +366,11 @@ test("real local HTTP roundtrip: 502 then SSE succeeds with stable request body"
     const config = JSON.parse(await import("node:fs").then(({ readFileSync }) => readFileSync(configPath, "utf8")));
     config.baseUrl = `http://127.0.0.1:${address.port}`;
     writeFileSync(configPath, JSON.stringify(config));
-    const { events, output } = await run();
+    const { events, output } = await run(id);
     assert.equal(output.stopReason, "stop", output.errorMessage);
     assert.equal(requests.length, 2);
     assert.equal(requests[0], requests[1]);
-    assert.equal(output.content[0].text, "OK");
+    assert.equal(output.content[0].text, "你🙂");
     assert.deepEqual(terminalTypes(events), ["done"]);
   } finally {
     await new Promise<void>((resolve, reject) => { server.close((error) => error ? reject(error) : resolve()); server.closeAllConnections(); });

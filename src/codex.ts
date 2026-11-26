@@ -11,18 +11,18 @@ import {
   type Tool,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import { nextSseChunk, parseSseEvent, redactHeaders, writeDebugFile } from "./http.js";
+import { redactHeaders, writeDebugFile } from "./http.js";
 import {
   fetchForRetry,
   HttpRequestError,
   RetryableRequestError,
   readResponseText,
-  readStreamChunk,
   resolveRetryConfig,
   UnsupportedStreamResponseError,
   upstreamStreamError,
   withRequestRetries,
 } from "./retry.js";
+import { iterateSseEvents } from "./sse.js";
 import { CODEX_INSTALLATION_ID, CODEX_VERSION, type Json, type RetryConfig } from "./types.js";
 import { extractRequestId, mapReasoningEffort, resetOutputState, sanitizeText, tryParseJson } from "./utils.js";
 
@@ -294,44 +294,16 @@ function applyCodexSsePayload(payload: any, output: AssistantMessage, stream: As
 async function consumeCodexStream(response: Response, output: AssistantMessage, stream: AssistantMessageEventStream, model: Model<Api>) {
   if (!response.body) throw new Error("Codex stream response body missing");
   const slots = new Map<number, any>();
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
   let terminal = false;
-  try {
-    while (true) {
-      const { value, done } = await readStreamChunk(reader);
-      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-      let parsedChunk = nextSseChunk(buffer);
-      while (parsedChunk) {
-        buffer = parsedChunk.rest;
-        const event = parseSseEvent(parsedChunk.chunk);
-        if (event.data && event.data !== "[DONE]") {
-          const payload = tryParseJson(event.data);
-          if (!payload) throw new Error(`invalid Codex SSE payload: ${event.data.slice(0, 200)}`);
-          applyCodexSsePayload(payload, output, stream, model, slots);
-          if (payload.type === "response.completed" || payload.type === "response.incomplete") terminal = true;
-        }
-        parsedChunk = nextSseChunk(buffer);
-      }
-      if (done) break;
-    }
-    const tail = buffer.trim();
-    if (tail) {
-      const event = parseSseEvent(tail);
-      if (event.data && event.data !== "[DONE]") {
-        const payload = tryParseJson(event.data);
-        if (!payload) throw new Error(`invalid Codex SSE payload: ${event.data.slice(0, 200)}`);
-        applyCodexSsePayload(payload, output, stream, model, slots);
-        if (payload.type === "response.completed" || payload.type === "response.incomplete") terminal = true;
-      }
-    }
-    if (!terminal) throw new RetryableRequestError("Codex stream ended before a terminal response event");
-    return response;
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
+  for await (const { data } of iterateSseEvents(response.body)) {
+    if (data === "[DONE]") continue;
+    const payload = tryParseJson(data);
+    if (!payload) throw new Error(`invalid Codex SSE payload: ${data.slice(0, 200)}`);
+    applyCodexSsePayload(payload, output, stream, model, slots);
+    if (payload.type === "response.completed" || payload.type === "response.incomplete") terminal = true;
   }
+  if (!terminal) throw new RetryableRequestError("Codex stream ended before a terminal response event");
+  return response;
 }
 
 // ── Streaming request ───────────────────────────────────────────────────────
