@@ -2,7 +2,7 @@
 
 A pi provider extension that adapts requests to the client-specific shapes accepted by AnyRouter.
 
-It currently supports both **Claude Code / Claude Agent SDK** requests and **Codex Responses Lite** requests. It does not require a separate local relay process.
+It supports **Claude Code / Claude Agent SDK**, **Codex Responses Lite**, and **Gemini GenerateContent** requests. It does not require a separate local relay process.
 
 ## Status
 
@@ -31,6 +31,7 @@ This package selects an adapter by model family:
 
 - Claude models (including AnyRouter's `gpt-6-astra-cc-format`) use `POST /v1/messages?beta=true` with Claude Code headers, system blocks, metadata, and Anthropic SSE conversion.
 - Codex models use `POST /v1/responses` with the Codex Responses Lite headers/body shape and OpenAI Responses SSE conversion.
+- Model IDs starting with `gemini-` (case-insensitive) default to the [Google Generative AI API](https://ai.google.dev/api/generate-content): `POST /v1beta/models/<id>:streamGenerateContent?alt=sse` with the selected AnyRouter key in `x-goog-api-key`.
 
 ## Features
 
@@ -134,7 +135,7 @@ Example:
 
 ### Automatic retries
 
-The optional root `retry` object applies to every account and to Claude SSE, Claude JSON and Codex SSE. It is re-read at the start of each model request, so retry-only changes apply to the next request without `/reload`. Registration changes such as accounts/models still require `/reload`.
+The optional root `retry` object applies to every account and to Claude SSE, Claude JSON, Codex SSE and Gemini SSE. It is re-read at the start of each model request, so retry-only changes apply to the next request without `/reload`. Registration changes such as accounts/models still require `/reload`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -210,6 +211,16 @@ Add the GPT model exposed through AnyRouter's Claude Code/Anthropic Messages rou
 ```
 
 Model routing is automatic: IDs containing the `cc-format` marker use the Claude Code messages adapter even when they start with `gpt`; regular GPT/Codex IDs continue to use Responses Lite. You can explicitly force a route with `api: "anthropic-messages"` or `api: "openai-codex-responses"`.
+
+### Gemini models
+
+Add the Gemini model IDs exposed by your account to `models`, for example `{ "id": "gemini-4-neon" }`. IDs starting with `gemini-` select the Google route automatically unless an explicit `api` overrides it; `api: "google-generative-ai"` also selects it for aliases without that prefix. The same `baseUrl` and AnyRouter account are used. For the Gemini route only, a trailing `/v1` or `/v1beta` on `baseUrl` is normalized to `/v1beta`.
+
+Gemini uses native SSE regardless of `PI_ANYROUTER_CC_STREAM_MODE`, which controls Claude only. An empty or unfinished stream is retried only if no content was emitted; there is no fallback to a different account or protocol. `--thinking off` omits the reasoning override and leaves the upstream default in effect.
+
+```bash
+pi --model anyrouter/gemini-4-neon --no-session --no-tools -p "Reply with exactly OK"
+```
 
 You can also override config values with environment variables:
 
@@ -326,7 +337,7 @@ pi install npm:pi-anyrouter
 
 ## Important behavior
 
-This package implements the Claude Code / Claude Agent SDK and Codex Responses Lite request shapes currently accepted by AnyRouter.
+This package implements the Claude Code / Claude Agent SDK, Codex Responses Lite, and Gemini GenerateContent request shapes currently accepted by AnyRouter.
 
 If AnyRouter changes its validation again, enable debug dumps and compare the request shape against fresh official client captures.
 

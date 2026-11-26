@@ -20,6 +20,7 @@ import {
 } from "./claude-code.js";
 import { buildCodexRequestBody, createCodexMetadata, getCodexResponsesUrl, tryStreamAnyRouterCodex } from "./codex.js";
 import { getAccountForProvider, loadSourceProvider } from "./config.js";
+import { isGeminiModel, tryStreamAnyRouterGemini } from "./gemini.js";
 import { writeDebugFile } from "./http.js";
 import { UnsupportedStreamResponseError } from "./retry.js";
 import { API_ID, CONFIG_PATH, type Json, type LoadedProvider, type LoadedProviderAccount, PROVIDER_NAME } from "./types.js";
@@ -46,6 +47,12 @@ function streamAnyRouterCc(model: Model<Api>, context: Context, options?: Simple
       const sessionId = options?.sessionId || randomUUID();
 
       const configuredModel = source.models.find((item) => item.id === model.id);
+      if (isGeminiModel(model.id, configuredModel?.api)) {
+        await tryStreamAnyRouterGemini(account.baseUrl, apiKey, model, context, output, stream, options, source.retry);
+        stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse", message: output });
+        stream.end();
+        return;
+      }
       if (isCodexModel(model.id, configuredModel?.api)) {
         const turnId = randomUUID();
         const metadata = createCodexMetadata(sessionId, turnId);
