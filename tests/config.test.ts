@@ -48,6 +48,8 @@ test("keeps the legacy single-key config as the anyrouter provider", () => {
   try {
     withEnv(clearOverrides(), () => {
       const source = loadSourceProvider(config.path);
+      assert.equal(source.geminiMode, "json");
+      assert.deepEqual(source.proxy, { urls: undefined, headerTimeoutMs: 30000 });
       assert.equal(source.defaultAccount, "default");
       assert.equal(source.baseUrl, "https://legacy.example");
       assert.equal(source.apiKey, "legacy-secret");
@@ -110,6 +112,21 @@ test("keeps the legacy API key override scoped to the default account", () => {
   }
 });
 
+test("validates the optional total wait budget and keeps it absent by default", () => {
+  const disabled = writeConfig({ baseUrl: "https://legacy.example", apiKey: "legacy-secret", models });
+  const enabled = writeConfig({ baseUrl: "https://legacy.example", apiKey: "legacy-secret", totalWaitTimeoutMs: 120000, models });
+  try {
+    withEnv(clearOverrides(), () => {
+      assert.equal(loadSourceProvider(disabled.path).totalWaitTimeoutMs, undefined);
+      assert.equal(loadSourceProvider(enabled.path).totalWaitTimeoutMs, 120000);
+      for (const value of [0, -1, 1.5, 86400001, "100", null]) {
+        const invalid = writeConfig({ baseUrl: "https://legacy.example", apiKey: "legacy-secret", totalWaitTimeoutMs: value, models });
+        try { assert.throws(() => loadSourceProvider(invalid.path), /totalWaitTimeoutMs/); } finally { invalid.cleanup(); }
+      }
+    });
+  } finally { disabled.cleanup(); enabled.cleanup(); }
+});
+
 test("rejects ambiguous account configuration without leaking key material", () => {
   const missingDefault = writeConfig({
     baseUrl: "https://shared.example",
@@ -141,4 +158,35 @@ test("rejects ambiguous account configuration without leaking key material", () 
     bothKeySources.cleanup();
     missingEnv.cleanup();
   }
+});
+
+test("loads root Gemini mode, model overrides and shared proxy settings", () => {
+  const config = writeConfig({ baseUrl: "https://shared.example", apiKey: "fixture-secret", geminiMode: "sse", proxy: { urls: ["http://127.0.0.1:10808"], headerTimeoutMs: 45000 }, models: [{ id: "gemini-4-neon", geminiMode: "json" }] });
+  try {
+    withEnv(clearOverrides(), () => {
+      const source = loadSourceProvider(config.path);
+      assert.equal(source.geminiMode, "sse");
+      assert.equal(source.models[0].geminiMode, "json");
+      assert.deepEqual(source.proxy, { urls: ["http://127.0.0.1:10808/"], headerTimeoutMs: 45000 });
+    });
+  } finally { config.cleanup(); }
+});
+
+for (const overrides of [
+  { geminiMode: "auto" }, { geminiMode: null },
+  { models: [{ id: "gemini-4-neon", geminiMode: "stream" }] },
+  { proxy: null }, { proxy: { urls: "http://proxy" } },
+  { proxy: { urls: ["http://user:private-password@proxy/path"] } },
+  { proxy: { headerTimeoutMs: null } }, { proxy: { headerTimeoutMs: -1 } },
+]) test(`rejects invalid Gemini/proxy configuration ${JSON.stringify(overrides).replace("private-password", "***")}`, () => {
+  const config = writeConfig({ baseUrl: "https://shared.example", apiKey: "fixture-secret", models, ...overrides });
+  try {
+    withEnv(clearOverrides(), () => {
+      assert.throws(() => loadSourceProvider(config.path), error => {
+        assert.match(String(error), /geminiMode|proxy/);
+        assert.doesNotMatch(String(error), /private-password|fixture-secret/);
+        return true;
+      });
+    });
+  } finally { config.cleanup(); }
 });

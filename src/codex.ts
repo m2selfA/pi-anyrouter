@@ -1,7 +1,6 @@
 import {
   type Api,
   type AssistantMessage,
-  type AssistantMessageEventStream,
   type Context,
   calculateCost,
   type ImageContent,
@@ -23,7 +22,7 @@ import {
   withRequestRetries,
 } from "./retry.js";
 import { iterateSseEvents } from "./sse.js";
-import { CODEX_INSTALLATION_ID, CODEX_VERSION, type Json, type RetryConfig } from "./types.js";
+import { CODEX_INSTALLATION_ID, CODEX_VERSION, type Json, type OutputEventSink, type RetryConfig } from "./types.js";
 import { extractRequestId, mapReasoningEffort, resetOutputState, sanitizeText, tryParseJson } from "./utils.js";
 
 // ── URL ─────────────────────────────────────────────────────────────────────
@@ -212,7 +211,7 @@ function applyCodexUsage(output: AssistantMessage, response: any, model: Model<A
 
 // ── SSE payload processing ──────────────────────────────────────────────────
 
-function applyCodexSsePayload(payload: any, output: AssistantMessage, stream: AssistantMessageEventStream, model: Model<Api>, slots: Map<number, any>) {
+function applyCodexSsePayload(payload: any, output: AssistantMessage, stream: OutputEventSink, model: Model<Api>, slots: Map<number, any>) {
   const type = payload?.type;
   if (!type || type === "response.in_progress" || type === "response.metadata") return;
   if (type === "error") {
@@ -291,7 +290,7 @@ function applyCodexSsePayload(payload: any, output: AssistantMessage, stream: As
 
 // ── Stream consumption ──────────────────────────────────────────────────────
 
-async function consumeCodexStream(response: Response, output: AssistantMessage, stream: AssistantMessageEventStream, model: Model<Api>) {
+async function consumeCodexStream(response: Response, output: AssistantMessage, stream: OutputEventSink, model: Model<Api>) {
   if (!response.body) throw new Error("Codex stream response body missing");
   const slots = new Map<number, any>();
   let terminal = false;
@@ -314,7 +313,7 @@ export async function tryStreamAnyRouterCodex(
   apiKey: string,
   model: Model<Api>,
   output: AssistantMessage,
-  stream: AssistantMessageEventStream,
+  stream: OutputEventSink,
   sessionId: string,
   metadata: ReturnType<typeof createCodexMetadata>,
   options?: SimpleStreamOptions,

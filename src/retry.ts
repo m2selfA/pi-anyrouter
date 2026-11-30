@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { fetchWithProxy, writeDebugFile } from "./http.js";
+import { fetchWithProxy, ProxyTransportError, writeDebugFile } from "./http.js";
+import { updateRequestProgress } from "./request-progress.js";
 import type { FetchInit, RetryConfig } from "./types.js";
 
 export const DEFAULT_RETRY_CONFIG: Readonly<RetryConfig> = Object.freeze({
@@ -79,7 +80,7 @@ export async function fetchForRetry(url: string, init: FetchInit) {
   try {
     return await fetchWithProxy(url, init);
   } catch (error) {
-    if (error instanceof TypeError && /fetch failed|failed to fetch/i.test(error.message)) {
+    if (error instanceof ProxyTransportError || (error instanceof TypeError && /fetch failed|failed to fetch/i.test(error.message))) {
       throw new RetryableRequestError(error.message, { cause: error });
     }
     throw error;
@@ -112,12 +113,16 @@ export async function withRequestRetries<T>(
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     context.signal?.throwIfAborted();
+    updateRequestProgress({ phase: "preparing", attempt: attempt + 1, maxAttempts: retry.maxRetries + 1, retryAt: undefined, route: undefined });
     try {
       const result = await operation(attempt);
       context.signal?.throwIfAborted();
       return result;
     } catch (error) {
-      if (context.signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+      // Prefer the structured cancellation reason (a wait budget or operator abort) over the
+      // transport's generic AbortError text so the terminal error stays actionable.
+      if (context.signal?.aborted) throw context.signal.reason ?? error;
+      if (error instanceof Error && error.name === "AbortError") throw error;
       if (!isRetryableFailure(error) || context.canRetry?.() === false) throw error;
       if (attempt >= retry.maxRetries) {
         if (attempt > 0 && error instanceof Error) error.message += ` (retries exhausted after ${attempt + 1} attempts)`;
@@ -132,7 +137,15 @@ export async function withRequestRetries<T>(
       const reason = error instanceof HttpRequestError ? `HTTP ${error.status}` : "transient upstream failure";
       console.warn(`[anyrouter] ${reason}; retry ${attempt + 1}/${retry.maxRetries} in ${waitMs}ms`);
       writeDebugFile("error", context.modelId, undefined, { phase: "retry", retry: attempt + 1, maxRetries: retry.maxRetries, delayMs: waitMs, reason });
-      await delay(waitMs, undefined, { signal: context.signal });
+      updateRequestProgress({ phase: "retry", attempt: attempt + 2, retryAt: performance.now() + waitMs });
+      try {
+        await delay(waitMs, undefined, { signal: context.signal });
+      } catch (backoffError) {
+        // A cancellation during backoff happens outside the operation try block above;
+        // keep the structured reason instead of the timer's generic AbortError text.
+        if (context.signal?.aborted) throw context.signal.reason ?? backoffError;
+        throw backoffError;
+      }
       context.onRetry?.();
     }
   }

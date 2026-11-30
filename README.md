@@ -31,7 +31,7 @@ This package selects an adapter by model family:
 
 - Claude models (including AnyRouter's `gpt-6-astra-cc-format`) use `POST /v1/messages?beta=true` with Claude Code headers, system blocks, metadata, and Anthropic SSE conversion.
 - Codex models use `POST /v1/responses` with the Codex Responses Lite headers/body shape and OpenAI Responses SSE conversion.
-- Model IDs starting with `gemini-` (case-insensitive) default to the [Google Generative AI API](https://ai.google.dev/api/generate-content): `POST /v1beta/models/<id>:streamGenerateContent?alt=sse` with the selected AnyRouter key in `x-goog-api-key`.
+- Model IDs starting with `gemini-` (case-insensitive) default to the [Google Generative AI API](https://ai.google.dev/api/generate-content): `POST /v1beta/models/<id>:generateContent` (JSON, default), or `:streamGenerateContent?alt=sse` when `geminiMode` is `"sse"`, with the selected AnyRouter key in `x-goog-api-key`.
 
 ## Features
 
@@ -43,6 +43,9 @@ This package selects an adapter by model family:
 - Built-in request/response debug dump
 - Supplies a four-tool Claude Code compatibility floor for sparse Pi contexts (while preserving real Pi tools)
 - Retries transient upstream failures like HTTP 520/502/503/504 automatically
+- Shows proxy/retry waiting progress in the TUI status line, so a stalled request is visible before any text arrives
+- Keeps per-route failure details (phase, error code, elapsed time) in the terminal error
+- Supports an optional total wait budget for the pre-output phase
 - Packaged so it can be shared as a pi package
 
 ## Install
@@ -135,7 +138,7 @@ Example:
 
 ### Automatic retries
 
-The optional root `retry` object applies to every account and to Claude SSE, Claude JSON, Codex SSE and Gemini SSE. It is re-read at the start of each model request, so retry-only changes apply to the next request without `/reload`. Registration changes such as accounts/models still require `/reload`.
+The optional root `retry` object applies to every account and to Claude SSE, Claude JSON, Codex SSE, Gemini JSON and Gemini SSE. It is re-read at the start of each model request, so retry-only changes apply to the next request without `/reload`. Registration changes such as accounts/models still require `/reload`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -164,6 +167,32 @@ This allows 31 attempts, with up to 60 seconds of backoff plus the time spent wa
 Retries cover HTTP `408`, `409`, `429`, `500`, `502`, `503`, `504`, `520`–`524`, `529`, fetch transport failures, interrupted response bodies, prematurely ended SSE, and structured transient SSE errors (such as `overloaded_error`). Authentication/invalid-request errors, malformed SSE and callback errors are returned immediately. Once any text, thinking or tool-call block has been emitted, the request is never replayed automatically. The same account, payload and session identifiers are used for all attempts; no account rotation occurs. An upstream request can still have been processed before a connection failure, so retries do not guarantee exactly-once upstream generation or billing.
 
 `Retry-After` (seconds or HTTP date) and `retry-after-ms` are honored as minimum waits. If the server asks for a delay above `maxDelayMs`, the error is returned without retrying early. Configuration values are validated; unknown options and invalid values produce a configuration error. `PI_ANYROUTER_CC_MAX_RETRIES` takes precedence over `retry.maxRetries`.
+
+### Optional total wait budget
+
+`totalWaitTimeoutMs` caps how long a request may wait for its first model output. It is a root-level option, defaults to unlimited, and is re-read at the start of each request.
+
+```json
+{
+  "baseUrl": "https://anyrouter.top",
+  "apiKey": "YOUR_ANYROUTER_KEY_OR_ENV_NAME",
+  "totalWaitTimeoutMs": 120000,
+  "retry": { "maxRetries": 10 },
+  "models": [{ "id": "gemini-4-neon" }]
+}
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `totalWaitTimeoutMs` | unset (unlimited) | Integer 1–86400000. Covers proxy failover, retries and backoff until the first text, thinking or tool-call output. |
+
+The budget is released as soon as useful model output starts, so a long stream is never cut short by this setting. If output has already been received when the deadline is processed, the answer is kept; the deadline only stops requests that are still waiting. For Gemini JSON mode there is no progress before the full body arrives, so the budget covers the whole wait for that response. Operator cancellation always wins over the budget, and a budget stop is reported as an error rather than an abort.
+
+### Waiting progress and error detail
+
+While a request is waiting, the TUI status line shows the model, phase (`waiting headers`, `waiting response`, `retry backoff`), the route (`proxy 1/2`, `direct`, `env proxy`), the attempt counter and elapsed seconds. It is cleared on success, failure, cancellation, model change and session switch. Status text never becomes model content and is skipped entirely when no UI is attached.
+
+When every configured route fails before response headers, the error names the last two attempted routes with their inferred phase (`dns`, `proxy-connect`, `connect`, `tls`, `headers` or `transport`), collected error codes and elapsed milliseconds. Every attempt stays attached to the error as `attempts`, and the debug dump records the same list. Proxy credentials, URL userinfo, bearer tokens and the request key are redacted. Phases are inferred from error codes and messages, not from wire-level instrumentation.
 
 ### Multiple accounts
 
@@ -216,7 +245,44 @@ Model routing is automatic: IDs containing the `cc-format` marker use the Claude
 
 Add the Gemini model IDs exposed by your account to `models`, for example `{ "id": "gemini-4-neon" }`. IDs starting with `gemini-` select the Google route automatically unless an explicit `api` overrides it; `api: "google-generative-ai"` also selects it for aliases without that prefix. The same `baseUrl` and AnyRouter account are used. For the Gemini route only, a trailing `/v1` or `/v1beta` on `baseUrl` is normalized to `/v1beta`.
 
-Gemini uses native SSE regardless of `PI_ANYROUTER_CC_STREAM_MODE`, which controls Claude only. An empty or unfinished stream is retried only if no content was emitted; there is no fallback to a different account or protocol. `--thinking off` omits the reasoning override and leaves the upstream default in effect.
+Gemini defaults to **non-streaming JSON** (`geminiMode: "json"`). Set root `geminiMode` to `"sse"` for native streaming, or set `geminiMode` on an individual model to override the root value. This is independent of `PI_ANYROUTER_CC_STREAM_MODE`, which controls Claude only. Both modes preserve text, thinking, usage, signed parts and tool-call/result roundtrips. In JSON mode, Pi content events are emitted after the complete JSON response arrives; the upstream request remains non-streaming. A failure does not automatically switch the Gemini mode or account. `--thinking off` omits the reasoning override and leaves the upstream default in effect.
+
+```json
+{
+  "geminiMode": "json",
+  "proxy": {
+    "urls": ["http://127.0.0.1:10808", "http://127.0.0.1:10920"],
+    "headerTimeoutMs": 90000
+  },
+  "models": [
+    { "id": "gemini-4-neon" },
+    { "id": "gemini-4-carbon", "geminiMode": "sse" }
+  ]
+}
+```
+
+Merge these fields into your existing `anyrouter.json`, preserving base URL, keys and accounts. Replace or remove the example second proxy. Model-specific `geminiMode` takes precedence over the root value, which defaults to `"json"`. Mode/proxy changes are read at the next request; `/reload` is needed to load updated extension code or register changed accounts/models.
+
+### Shared proxy configuration
+
+Root `proxy` applies to **all accounts and adapters**: Claude JSON/SSE, Codex SSE and Gemini JSON/SSE. It uses the existing shared HTTP layer and requires no additional service.
+
+SOCKS5 uses the installed Undici implementation, which currently marks this transport experimental. Prefer HTTP/HTTPS proxies when you require its stable transport path.
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `proxy.urls` omitted | Environment | Preserve `HTTPS_PROXY` / `HTTP_PROXY` and `NO_PROXY`, including lowercase variants. |
+| `proxy.urls: ["http://…", "socks5://…"]` | — | Try these HTTP, HTTPS or SOCKS5 proxies in order. Overrides environment proxy settings and `NO_PROXY`; never adds a direct fallback. |
+| `proxy.urls: []` | — | Explicit direct connections, ignoring environment proxy settings. |
+| `proxy.headerTimeoutMs` | `30000` | Integer 1–300000. For an explicit nonempty list, deadline per proxy until response headers arrive, including connection, TLS/tunnel setup, sending the request and waiting for generation. No effect on legacy environment routing. |
+
+Each fetch starts at the first proxy. Connection failures, proxy handshake/authentication rejection and response-header timeouts advance to the next. After headers arrive, this timer is cleared; slower body generation can continue, and caller cancellation remains effective. Non-streaming generation can take longer before headers: increase `headerTimeoutMs` accordingly (the example uses 90 seconds).
+
+HTTP responses from the endpoint, including 401/429/502, follow the existing HTTP retry policy instead of triggering an immediate proxy switch. Proxy 407/CONNECT handshake rejection is an exception. Caller cancellation, TLS certificate verification errors and invalid request options do not switch proxies. Body interruption does not switch proxies within that fetch; adapter retries may still run before any text, thinking or tool call is exposed, as described above.
+
+If every proxy fails, a transport error reaches the existing retry policy, which may traverse the entire list again. The maximum sends per transport is `(retry.maxRetries + 1) × proxy count`. Set `retry.maxRetries: 0` for one traversal. Automatic Claude SSE-to-JSON fallback, when enabled, has its existing separate transport budget.
+
+A socket failure or timeout can occur after the upstream accepted a POST: switching proxies cannot guarantee exactly-once execution or prevent duplicate billing. Failover messages identify proxy positions without printing URL credentials. TLS certificate verification stays enabled.
 
 ```bash
 pi --model anyrouter/gemini-4-neon --no-session --no-tools -p "Reply with exactly OK"
@@ -283,7 +349,7 @@ Default debug output directory:
 
 Transient failures are retried according to the `retry` settings above. Each retry prints its number and delay to stderr; with debug enabled, a `phase: "retry"` record is also saved. Exhaustion returns a Pi error event with the final HTTP status and total attempts; it is not converted into a successful assistant text reply.
 
-The runtime uses SSE by default (`PI_ANYROUTER_CC_STREAM_MODE=force`). AnyRouter's Claude Code route currently rejects sparse tool declarations; the adapter preserves configured Pi tools and adds compatibility schemas until four Claude-style tools are present. For troubleshooting, you can force old behavior with:
+Claude uses SSE by default (`PI_ANYROUTER_CC_STREAM_MODE=force`); Gemini defaults to JSON and uses `geminiMode` independently. AnyRouter's Claude Code route currently rejects sparse tool declarations; the adapter preserves configured Pi tools and adds compatibility schemas until four Claude-style tools are present. For troubleshooting, you can force old behavior with:
 
 ```bash
 PI_ANYROUTER_CC_STREAM_MODE=off pi --model anyrouter/claude-opus-4-8 -p "Reply with exactly OK"
@@ -297,7 +363,7 @@ This repo is already structured as a pi package through `package.json`:
 {
   "keywords": ["pi-package"],
   "pi": {
-    "extensions": ["./index.ts"]
+    "extensions": ["./src/index.ts"]
   }
 }
 ```

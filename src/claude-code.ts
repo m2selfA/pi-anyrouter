@@ -1,7 +1,6 @@
 import type {
   Api,
   AssistantMessage,
-  AssistantMessageEventStream,
   ImageContent,
   Message,
   Model,
@@ -29,6 +28,7 @@ import {
   CLAUDE_CODE_VERSION_BUILD,
   CLAUDE_DEVICE_ID,
   type Json,
+  type OutputEventSink,
   type RetryConfig,
   STAINLESS_ARCH,
   STAINLESS_OS,
@@ -226,7 +226,7 @@ export function createClaudeCodeSystem(systemPrompt: string) {
 
 // ── SSE payload processing ──────────────────────────────────────────────────
 
-export function applyJsonResponseToOutput(response: any, output: AssistantMessage, stream: AssistantMessageEventStream, model: Model<Api>) {
+export function applyJsonResponseToOutput(response: any, output: AssistantMessage, stream: OutputEventSink, model: Model<Api>) {
   updateUsageFromAnthropic(output, response?.usage || {}, model);
   output.stopReason = mapStopReason(response?.stop_reason || "end_turn");
 
@@ -257,13 +257,7 @@ export function applyJsonResponseToOutput(response: any, output: AssistantMessag
   }
 }
 
-function applySsePayloadEvent(
-  payload: any,
-  output: AssistantMessage,
-  stream: AssistantMessageEventStream,
-  model: Model<Api>,
-  blockIndexByEventIndex: Map<number, number>,
-) {
+function applySsePayloadEvent(payload: any, output: AssistantMessage, stream: OutputEventSink, model: Model<Api>, blockIndexByEventIndex: Map<number, number>) {
   if (!payload?.type || payload.type === "ping" || payload.type === "message_stop") return;
 
   if (payload.type === "error") {
@@ -386,7 +380,7 @@ function applySsePayloadEvent(
 
 // ── Stream consumption ──────────────────────────────────────────────────────
 
-async function consumeCcStream(response: Response, output: AssistantMessage, stream: AssistantMessageEventStream, model: Model<Api>) {
+async function consumeCcStream(response: Response, output: AssistantMessage, stream: OutputEventSink, model: Model<Api>) {
   if (!response.body) throw new Error("stream response body missing");
   const blockIndexByEventIndex = new Map<number, number>();
   let terminal = false;
@@ -409,7 +403,7 @@ export async function tryStreamAnyRouterCc(
   apiKey: string,
   model: Model<Api>,
   output: AssistantMessage,
-  stream: AssistantMessageEventStream,
+  stream: OutputEventSink,
   sessionId: string,
   options?: SimpleStreamOptions,
   retry: RetryConfig = resolveRetryConfig(),

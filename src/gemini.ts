@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import {
   type Api,
   type AssistantMessage,
-  type AssistantMessageEventStream,
   type Context,
   calculateCost,
   contentText,
@@ -29,20 +28,20 @@ import {
   withRequestRetries,
 } from "./retry.js";
 import { iterateSseEvents } from "./sse.js";
-import type { Json, RetryConfig } from "./types.js";
+import type { GeminiMode, Json, OutputEventSink, RetryConfig } from "./types.js";
 import { resetOutputState } from "./utils.js";
 
 export function isGeminiModel(modelId: string, configuredApi?: string) {
   return configuredApi ? configuredApi === "google-generative-ai" : /^gemini-/i.test(modelId);
 }
 
-function getGeminiUrl(baseUrl: string, modelId: string) {
+function getGeminiUrl(baseUrl: string, modelId: string, mode: GeminiMode) {
   const url = new URL(baseUrl);
   if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("Gemini baseUrl must use HTTP or HTTPS");
   if (url.username || url.password || url.search || url.hash) throw new Error("Gemini baseUrl cannot contain credentials, a query, or a fragment");
   const prefix = url.pathname.replace(/\/+$/, "").replace(/\/v1(?:beta)?$/, "");
-  url.pathname = `${prefix}/v1beta/models/${encodeURIComponent(modelId)}:streamGenerateContent`;
-  url.searchParams.set("alt", "sse");
+  url.pathname = `${prefix}/v1beta/models/${encodeURIComponent(modelId)}:${mode === "sse" ? "streamGenerateContent" : "generateContent"}`;
+  if (mode === "sse") url.searchParams.set("alt", "sse");
   return url.toString();
 }
 
@@ -109,16 +108,28 @@ function geminiStreamError(error: Json, redact: (value: string) => string) {
 
 type GeminiOptions = SimpleStreamOptions & { onProviderStreamEvent?: (event: unknown, model: Model<Api>) => void | Promise<void> };
 
-async function consumeGeminiStream(
+async function* geminiEvents(response: Response, mode: GeminiMode) {
+  if (mode === "json") {
+    yield { event: "message", data: await readResponseText(response) };
+  } else if (response.body) {
+    yield* iterateSseEvents(response.body);
+  }
+}
+
+async function consumeGeminiResponse(
   response: Response,
+  mode: GeminiMode,
   model: Model<Api>,
   output: AssistantMessage,
-  stream: AssistantMessageEventStream,
+  stream: OutputEventSink,
   options: GeminiOptions | undefined,
   redact: (value: string) => string,
 ) {
   const requestId = response.headers.get("x-oneapi-request-id");
-  const premature = () => new RetryableRequestError(`Gemini SSE ended without a finish reason${requestId ? ` (request ID: ${requestId})` : ""}`);
+  const premature = () =>
+    new RetryableRequestError(
+      `Gemini ${mode === "sse" ? "SSE ended" : "JSON response arrived"} without a finish reason${requestId ? ` (request ID: ${requestId})` : ""}`,
+    );
   if (!response.body) throw premature();
   let cursor = -1;
   let finishing: string | undefined;
@@ -132,11 +143,13 @@ async function consumeGeminiStream(
   }
 
   try {
-    for await (const { event, data } of iterateSseEvents(response.body)) {
+    for await (const { event, data } of geminiEvents(response, mode)) {
+      options?.signal?.throwIfAborted();
       if (data === "[DONE]") break;
       const chunk: Json = JSON.parse(data);
-      if (!chunk || typeof chunk !== "object" || Array.isArray(chunk)) throw new Error("Invalid Gemini SSE event");
+      if (!chunk || typeof chunk !== "object" || Array.isArray(chunk)) throw new Error(`Invalid Gemini ${mode === "sse" ? "SSE event" : "JSON response"}`);
       await options?.onProviderStreamEvent?.(chunk, model);
+      options?.signal?.throwIfAborted();
       if (chunk.error || event === "error") throw geminiStreamError(chunk.error ?? chunk, redact);
       if (chunk.promptFeedback?.blockReason && chunk.promptFeedback.blockReason !== "BLOCK_REASON_UNSPECIFIED") {
         throw new Error(`Gemini blocked the prompt: ${chunk.promptFeedback.blockReason}`);
@@ -216,22 +229,23 @@ export async function tryStreamAnyRouterGemini(
   model: Model<Api>,
   context: Context,
   output: AssistantMessage,
-  stream: AssistantMessageEventStream,
+  stream: OutputEventSink,
   options: GeminiOptions | undefined,
   retry: RetryConfig,
+  mode: GeminiMode = "json",
 ) {
-  const url = getGeminiUrl(baseUrl, model.id);
+  const url = getGeminiUrl(baseUrl, model.id, mode);
   const payload = buildBody(model, context, options);
   const replacement = await options?.onPayload?.(payload, model);
   const body = replacement === undefined ? payload : replacement;
   const serialized = JSON.stringify(body);
-  const headers = { "content-type": "application/json", accept: "text/event-stream", "x-goog-api-key": apiKey };
+  const headers = { "content-type": "application/json", accept: mode === "sse" ? "text/event-stream" : "application/json", "x-goog-api-key": apiKey };
   const redact = (value: string) => (apiKey ? value.replaceAll(apiKey, "***") : value);
   stream.push({ type: "start", partial: output });
   return withRequestRetries(
     retry,
     async () => {
-      writeDebugFile("request", model.id, undefined, { url, body, transport: "gemini-sse" });
+      writeDebugFile("request", model.id, undefined, { url, body, transport: `gemini-${mode}` });
       const response = await fetchForRetry(url, { method: "POST", headers, body: serialized, signal: options?.signal, redirect: "error" });
       const requestId = response.headers.get("x-oneapi-request-id") ?? undefined;
       try {
@@ -240,16 +254,19 @@ export async function tryStreamAnyRouterGemini(
           throw new HttpRequestError(response.status, redact(await readResponseText(response)), response.headers);
         }
         const contentType = response.headers.get("content-type");
-        if (!contentType?.toLowerCase().includes("text/event-stream")) {
-          throw new UnsupportedStreamResponseError(`Gemini stream response was not SSE (content-type=${contentType || "<missing>"})`);
+        const expectedType = mode === "sse" ? "text/event-stream" : "application/json";
+        if (!contentType?.toLowerCase().includes(expectedType)) {
+          throw new UnsupportedStreamResponseError(
+            `Gemini ${mode} response has an unexpected content-type=${contentType || "<missing>"}; expected ${expectedType}`,
+          );
         }
-        await consumeGeminiStream(response, model, output, stream, options, redact);
+        await consumeGeminiResponse(response, mode, model, output, stream, options, redact);
         writeDebugFile("response", model.id, requestId, {
           status: response.status,
           responseId: output.responseId,
           stopReason: output.stopReason,
           usage: output.usage,
-          transport: "gemini-sse",
+          transport: `gemini-${mode}`,
         });
       } finally {
         if (!response.body?.locked) await response.body?.cancel().catch(() => {});

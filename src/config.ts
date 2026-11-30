@@ -1,6 +1,21 @@
 import { readFileSync } from "node:fs";
+import { resolveProxyConfig } from "./http.js";
 import { resolveRetryConfig } from "./retry.js";
-import { CONFIG_PATH, type LoadedProvider, type LoadedProviderAccount, PROVIDER_NAME, type ProviderAccountConfig, type ProviderConfigFile } from "./types.js";
+import {
+  CONFIG_PATH,
+  type GeminiMode,
+  type LoadedProvider,
+  type LoadedProviderAccount,
+  PROVIDER_NAME,
+  type ProviderAccountConfig,
+  type ProviderConfigFile,
+} from "./types.js";
+import { resolveTotalWaitTimeoutMs } from "./wait-budget.js";
+
+export function resolveGeminiMode(value: unknown = "json"): GeminiMode {
+  if (value !== "json" && value !== "sse") throw new Error('geminiMode must be "json" or "sse".');
+  return value;
+}
 
 const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
@@ -151,10 +166,17 @@ export function loadSourceProvider(configPath = CONFIG_PATH): LoadedProvider {
     accounts[defaultAccount] = buildAccount(defaultAccount, { apiKey: parsed.apiKey }, defaultAccount, sharedBaseUrl, baseUrlOverride, apiKeyOverride);
   }
 
+  const geminiMode = resolveGeminiMode(parsed.geminiMode);
+  for (const model of models) if (model.geminiMode !== undefined) resolveGeminiMode(model.geminiMode);
+  const proxy = resolveProxyConfig(parsed.proxy);
   const retry = resolveRetryConfig(parsed.retry);
+  const totalWaitTimeoutMs = resolveTotalWaitTimeoutMs(parsed.totalWaitTimeoutMs);
   const selected = accounts[defaultAccount];
   return {
+    geminiMode,
+    proxy,
     retry,
+    totalWaitTimeoutMs,
     baseUrl: selected.baseUrl,
     apiKey: selected.apiKey,
     defaultAccount,

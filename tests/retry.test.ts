@@ -192,6 +192,30 @@ test("abort during backoff yields aborted without fallback or another fetch", as
   assert.deepEqual(terminalTypes(events), ["error"]);
 });
 
+test("aborted retries surface the structured cancellation reason instead of the transport AbortError text", async () => {
+  const controller = new AbortController();
+  const budgetError = Object.assign(new Error("Total wait budget exhausted after 200ms (limit 200ms, before first model output)."), { name: "WaitBudgetExceededError" });
+  const result = withRequestRetries({ ...retry, maxRetries: 5, initialDelayMs: 50, maxDelayMs: 50 }, async () => {
+    controller.abort(budgetError);
+    throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+  }, { modelId: "gemini-test", signal: controller.signal });
+  await assert.rejects(result, error => error === budgetError);
+});
+
+test("a cancellation during backoff keeps the structured reason instead of the timer AbortError", async () => {
+  const controller = new AbortController();
+  const budgetError = Object.assign(new Error("Total wait budget exhausted after 30ms (limit 30ms, before first model output)."), { name: "WaitBudgetExceededError" });
+  const result = withRequestRetries({ ...retry, maxRetries: 3, initialDelayMs: 40, maxDelayMs: 40 }, async () => {
+    setTimeout(() => controller.abort(budgetError), 5);
+    throw new HttpRequestError(503, "busy", new Headers());
+  }, { modelId: "gemini-test", signal: controller.signal });
+  await assert.rejects(result, error => error === budgetError);
+});
+test("a foreign AbortError without an aborted signal is not retried", async () => {
+  let attempts = 0;
+  await assert.rejects(withRequestRetries({ ...retry, maxRetries: 3 }, async () => { attempts++; throw Object.assign(new Error("cancelled elsewhere"), { name: "AbortError" }); }, { modelId: "gemini-test" }), /cancelled elsewhere/);
+  assert.equal(attempts, 1);
+});
 test("already aborted request never fetches", async (t) => {
   configure("auto");
   let attempts = 0;

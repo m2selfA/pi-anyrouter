@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test, { after } from "node:test";
+import test, { after, beforeEach } from "node:test";
 import type { Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 
 const directory = mkdtempSync(join(tmpdir(), "pi-anyrouter-gemini-"));
@@ -12,7 +12,7 @@ const env = {
   PI_ANYROUTER_CC_BASE_URL: undefined,
   PI_ANYROUTER_CC_API_KEY: undefined,
   PI_ANYROUTER_CC_MAX_RETRIES: undefined,
-  PI_ANYROUTER_CC_STREAM_MODE: "off", // Claude-only option; Gemini must still use native SSE.
+  PI_ANYROUTER_CC_STREAM_MODE: "off", // Claude-only; explicit Gemini mode is tested independently.
   NO_PROXY: "*",
 };
 const oldEnv = Object.entries(env).map(([key, value]) => {
@@ -31,13 +31,18 @@ after(() => {
 
 const { default: extension } = await import("../src/index.js");
 const { isGeminiModel } = await import("../src/gemini.js");
-writeFileSync(configPath, JSON.stringify({
+const fixtureConfig = {
+  geminiMode: "sse",
   baseUrl: "https://anyrouter.invalid/router/v1beta/",
   defaultAccount: "main",
   accounts: { main: { apiKey: "main-key" }, lab: { apiKey: "lab-key", baseUrl: "https://lab.invalid/v1" } },
   models: [{ id: "gemini-4-neon" }, { id: "gemini-4-carbon" }, { id: "gemini-fixture-next" }, { id: "custom-google-alias", api: "google-generative-ai" }],
   retry: { maxRetries: 1, initialDelayMs: 0, maxDelayMs: 0, jitter: false },
-}));
+};
+function configure(overrides: Record<string, unknown> = {}) {
+  writeFileSync(configPath, JSON.stringify({ ...fixtureConfig, ...overrides }));
+}
+beforeEach(() => configure());
 
 const user = { role: "user" as const, content: "Reply with OK", timestamp: 1 };
 const tools = [{ name: "probe", description: "Return a test value", parameters: { type: "object", properties: {} } }];
@@ -180,6 +185,107 @@ test("HTTP auth errors are permanent and redact the key", async (t) => {
   assert.equal(fetch.mock.callCount(), 1);
   assert.match(output.errorMessage, /HTTP 401: Invalid token \*\*\*/);
   assert.doesNotMatch(output.errorMessage, /main-key/);
+});
+
+test("Gemini defaults to JSON and preserves thinking, usage, hooks and signed tool roundtrip", async (t) => {
+  configure({ geminiMode: undefined });
+  let attempts = 0;
+  const seen: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "https://anyrouter.invalid/router/v1beta/models/gemini-4-neon:generateContent");
+    assert.equal(new Headers(init.headers).get("accept"), "application/json");
+    assert.equal(new Headers(init.headers).get("x-goog-api-key"), "main-key");
+    assert.equal(init.redirect, "error");
+    const payload = JSON.parse(String(init.body));
+    if (++attempts === 1) {
+      assert.equal(payload.generationConfig.temperature, 0);
+      assert.equal(payload.toolConfig.functionCallingConfig.mode, "ANY");
+      return Response.json({ ...candidate([
+        { thought: true, text: "checking", thoughtSignature: "Yw==" },
+        { text: "before" }, { text: "", thoughtSignature: "YQ==" },
+        { functionCall: { name: "probe", id: "json_call", args: { value: 1 } }, thoughtSignature: "Yg==" },
+      ], "STOP"), responseId: "json-response", usageMetadata: { promptTokenCount: 12, cachedContentTokenCount: 2, candidatesTokenCount: 2, thoughtsTokenCount: 3, totalTokenCount: 17 } });
+    }
+    assert.deepEqual(payload.contents[1].parts, [
+      { thought: true, text: "checking", thoughtSignature: "Yw==" },
+      { text: "before" }, { text: "", thoughtSignature: "YQ==" },
+      { functionCall: { name: "probe", id: "json_call", args: { value: 1 } }, thoughtSignature: "Yg==" },
+    ]);
+    assert.deepEqual(payload.contents[2], { role: "user", parts: [{ functionResponse: { name: "probe", id: "json_call", response: { output: "OK" } } }] });
+    return Response.json(candidate([{ text: "OK" }], "STOP"));
+  });
+  const first = await run("gemini-4-neon", { messages: [user], tools } as Context, {
+    temperature: 0, reasoning: "low", toolChoice: "any",
+    onPayload(body) { seen.push("payload"); return body; },
+    onResponse(response) { seen.push("response"); assert.equal(response.status, 200); },
+  });
+  assert.deepEqual(seen, ["payload", "response"]);
+  assert.equal(first.output.stopReason, "toolUse");
+  assert.equal(first.output.responseId, "json-response");
+  assert.deepEqual([first.output.usage.input, first.output.usage.cacheRead, first.output.usage.output, first.output.usage.reasoning, first.output.usage.totalTokens], [10, 2, 5, 3, 17]);
+  assert.equal(first.events.filter(x => x === "start").length, 1);
+  assert.equal(first.events.filter(x => x === "done").length, 1);
+  const second = await run("gemini-4-neon", { messages: [user, first.output, { role: "toolResult", toolCallId: "json_call", toolName: "probe", content: [{ type: "text", text: "OK" }], isError: false, timestamp: 2 }], tools } as Context);
+  assert.equal(second.output.content[0].text, "OK");
+  assert.equal(attempts, 2);
+});
+
+for (const [rootMode, modelMode] of [["json", "sse"], ["sse", "json"]] as const) {
+  test(`model ${modelMode} overrides root ${rootMode}; config updates apply to the next request`, async (t) => {
+    configure({ geminiMode: rootMode, models: [{ id: "gemini-4-neon", geminiMode: modelMode }] });
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      calls++;
+      assert.equal(url.endsWith(modelMode === "sse" ? ":streamGenerateContent?alt=sse" : ":generateContent"), true);
+      return modelMode === "sse" ? sse(candidate([{ text: "OK" }], "STOP")) : Response.json(candidate([{ text: "OK" }], "STOP"));
+    });
+    assert.equal((await run()).output.stopReason, "stop");
+    assert.equal(calls, 1);
+  });
+}
+
+for (const [label, response, expectedError] of [
+  ["malformed JSON", () => new Response("{bad", { headers: { "content-type": "application/json" } }), /JSON|property name/],
+  ["blocked JSON", () => Response.json({ promptFeedback: { blockReason: "SAFETY" } }), /blocked the prompt/],
+  ["non-object JSON", () => Response.json([]), /Invalid Gemini JSON/],
+  ["JSON mode receives SSE", () => sse(candidate([{ text: "unexpected" }], "STOP")), /unexpected content-type/],
+  ["unfinished JSON with content", () => Response.json(candidate([{ text: "partial" }])), /without a finish reason/],
+] as const) {
+  test(`${label}: does not replay or change transport`, async (t) => {
+    configure({ geminiMode: "json" });
+    const fetch = t.mock.method(globalThis, "fetch", async () => response());
+    const { output } = await run();
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(output.stopReason, "error");
+    assert.match(output.errorMessage, expectedError);
+  });
+}
+
+test("JSON retries transient HTTP failures with the same body and one terminal event", async (t) => {
+  configure({ geminiMode: "json" });
+  const bodies: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    bodies.push(init.body);
+    return bodies.length === 1 ? new Response("busy", { status: 503 }) : Response.json(candidate([{ text: "OK" }], "MAX_TOKENS"));
+  });
+  const { output, events } = await run();
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0], bodies[1]);
+  assert.equal(output.stopReason, "length");
+  assert.deepEqual(events.filter(x => x === "done" || x === "error"), ["done"]);
+});
+
+test("JSON provider hook cancellation does not emit answer content", async (t) => {
+  configure({ geminiMode: "json" });
+  const controller = new AbortController();
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(candidate([{ text: "unwanted" }], "STOP")));
+  const { output } = await run("gemini-4-neon", { messages: [user] }, {
+    signal: controller.signal,
+    onResponse() { controller.abort(); },
+  });
+  assert.equal(output.stopReason, "aborted");
+  assert.equal(output.content.length, 0);
+  assert.equal(fetch.mock.callCount(), 1);
 });
 
 test("cancellation does not start a request or retry", async (t) => {

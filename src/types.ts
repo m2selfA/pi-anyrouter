@@ -6,12 +6,16 @@ import { join } from "node:path";
 
 export type Json = Record<string, any>;
 export type StreamMode = "off" | "auto" | "force";
+export type GeminiMode = "json" | "sse";
+export type ProxyConfig = { urls?: string[]; headerTimeoutMs: number };
 export type FetchInit = Parameters<typeof fetch>[1];
+export type OutputEventSink = Pick<import("@earendil-works/pi-ai").AssistantMessageEventStream, "push">;
 
 export type ProviderModelConfig = {
   id: string;
   name?: string;
   api?: string;
+  geminiMode?: GeminiMode;
   reasoning?: boolean;
   input?: ("text" | "image")[];
   cost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
@@ -36,7 +40,11 @@ export type RetryConfig = {
 };
 
 export type ProviderConfigFile = {
+  geminiMode?: GeminiMode;
+  proxy?: Partial<ProxyConfig>;
   retry?: Partial<RetryConfig>;
+  /** Optional cap on waiting before the first model output; omitted keeps unlimited waiting. */
+  totalWaitTimeoutMs?: number;
   baseUrl?: string;
   apiKey?: string;
   defaultAccount?: string;
@@ -52,7 +60,10 @@ export type LoadedProviderAccount = {
 };
 
 export type LoadedProvider = {
+  geminiMode: GeminiMode;
+  proxy: ProxyConfig;
   retry: RetryConfig;
+  totalWaitTimeoutMs?: number;
   baseUrl: string;
   apiKey: string;
   defaultAccount: string;

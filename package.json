@@ -1,6 +1,6 @@
 {
   "name": "@lll9p/pi-anyrouter",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": false,
   "type": "module",
   "description": "Unofficial pi provider extension for AnyRouter Claude Code, Codex Responses Lite, and Gemini GenerateContent routes",
@@ -40,7 +40,7 @@
     "lint:fix": "biome check --write src/",
     "format": "biome format --write src/",
     "check": "tsc --noEmit && biome check src/",
-    "test": "tsx --test tests/protocol.test.ts tests/config.test.ts tests/retry.test.ts tests/gemini.test.ts",
+    "test": "tsx --test tests/protocol.test.ts tests/config.test.ts tests/retry.test.ts tests/gemini.test.ts tests/http.test.ts tests/proxy-integration.test.ts tests/progress.test.ts tests/transport-errors.test.ts tests/wait-budget.test.ts tests/progress-integration.test.ts",
     "pack:dry-run": "npm pack --dry-run"
   },
   "dependencies": {
