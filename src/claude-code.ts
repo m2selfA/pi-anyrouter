@@ -87,10 +87,14 @@ export function convertMessages(messages: Message[]) {
       const blocks: any[] = [];
       for (const block of msg.content) {
         if (block.type === "text" && block.text.trim()) blocks.push({ type: "text", text: sanitizeText(block.text) });
-        else if (block.type === "thinking" && block.thinking.trim()) {
-          if ((block as ThinkingContent).thinkingSignature) {
-            blocks.push({ type: "thinking", thinking: sanitizeText(block.thinking), signature: (block as ThinkingContent).thinkingSignature });
-          } else {
+        else if (block.type === "thinking") {
+          const signature = (block as ThinkingContent).thinkingSignature;
+          // Gemini *-cc-format requires signed thinking to be replayed exactly
+          // before the tool_use it authorized. Keep even an empty signed block:
+          // dropping it makes the following tool turn fail signature validation.
+          if (signature) {
+            blocks.push({ type: "thinking", thinking: sanitizeText(block.thinking), signature });
+          } else if (block.thinking.trim()) {
             blocks.push({ type: "text", text: sanitizeText(block.thinking) });
           }
         } else if (block.type === "toolCall") {

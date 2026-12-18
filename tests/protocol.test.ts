@@ -3,9 +3,34 @@ import test from "node:test";
 import { convertMessages, ensureClaudeCodeTools, getClaudeCodeHeaders } from "../src/claude-code.js";
 import { iterateSseEvents } from "../src/sse.js";
 import { isCodexModel } from "../src/utils.js";
+import { isGeminiModel } from "../src/gemini.js";
 
 test("normalizes a plain user message as Claude Code does", () => {
   assert.deepEqual(convertMessages([{ role: "user", content: "hello" }] as any), [{ role: "user", content: "hello" }]);
+});
+
+test("replays Gemini cc-format signed thinking, including an empty signed block before tool_use", () => {
+  const messages = convertMessages([
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "checking the request", thinkingSignature: "opaque-gemini-signature" },
+        { type: "thinking", thinking: "", thinkingSignature: "opaque-empty-signature" },
+        { type: "toolCall", id: "call_1", name: "probe", arguments: { ok: true } },
+      ],
+    },
+  ] as any);
+
+  assert.deepEqual(messages, [
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "checking the request", signature: "opaque-gemini-signature" },
+        { type: "thinking", thinking: "", signature: "opaque-empty-signature" },
+        { type: "tool_use", id: "call_1", name: "Probe", input: { ok: true } },
+      ],
+    },
+  ]);
 });
 
 test("pads sparse tool declarations to the AnyRouter route minimum", () => {
@@ -46,6 +71,12 @@ test("routes gpt-6-astra-cc-format through the Claude Code messages adapter", ()
   assert.equal(isCodexModel("gpt-5.6-sol"), true);
   assert.equal(isCodexModel("gpt-6-astra-cc-format", "openai-codex-responses"), true);
   assert.equal(isCodexModel("gpt-5.6-sol", "anthropic-messages"), false);
+});
+
+test("routes gemini-*-cc-format through Claude Code before the Gemini prefix", () => {
+  assert.equal(isGeminiModel("gemini-4-neon-cc-format"), false);
+  assert.equal(isCodexModel("gemini-4-neon-cc-format"), false);
+  assert.equal(isGeminiModel("gemini-4-neon"), true);
 });
 
 test("decodes fragmented UTF-8 SSE frames, multiline data, and an unterminated tail", async () => {

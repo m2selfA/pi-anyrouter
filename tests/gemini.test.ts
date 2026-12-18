@@ -70,6 +70,9 @@ test("Gemini routing uses the case-insensitive prefix only when API is not confi
   assert.equal(isGeminiModel("gemini-4-carbon", "anthropic-messages"), false);
   assert.equal(isGeminiModel("gemini-4-neon", "openai-codex-responses"), false);
   assert.equal(isGeminiModel("gpt-6-astra-cc-format"), false);
+  assert.equal(isGeminiModel("gemini-4-neon-cc-format"), false);
+  assert.equal(isGeminiModel("gemini-4-neon-cc-format", "google-generative-ai"), true, "explicit API override wins");
+  assert.equal(isGeminiModel("gemini-4-neon-cc-format", "anthropic-messages"), false);
   assert.equal(isGeminiModel("not-gemini-fixture-next"), false);
 });
 

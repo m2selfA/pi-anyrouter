@@ -29,7 +29,12 @@ Some AnyRouter Claude endpoints, especially `claude-opus-4-6`, reject older or m
 
 This package selects an adapter by model family:
 
-- Claude models (including AnyRouter's `gpt-6-astra-cc-format`) use `POST /v1/messages?beta=true` with Claude Code headers, system blocks, metadata, and Anthropic SSE conversion.
+- Claude models and AnyRouter `*-cc-format` models (including
+  `gpt-6-astra-cc-format` and `gemini-*-cc-format`) use
+  `POST /v1/messages?beta=true` with Claude Code headers, system blocks,
+  metadata, and Anthropic SSE conversion. Gemini-named `cc-format` models are
+  routed by protocol marker before their `gemini-` prefix; their signed thinking
+  blocks are retained and replayed ahead of the corresponding tool call.
 - Codex models use `POST /v1/responses` with the Codex Responses Lite headers/body shape and OpenAI Responses SSE conversion.
 - Model IDs starting with `gemini-` (case-insensitive) default to the [Google Generative AI API](https://ai.google.dev/api/generate-content): `POST /v1beta/models/<id>:generateContent` (JSON, default), or `:streamGenerateContent?alt=sse` when `geminiMode` is `"sse"`, with the selected AnyRouter key in `x-goog-api-key`.
 
@@ -239,7 +244,14 @@ Add the GPT model exposed through AnyRouter's Claude Code/Anthropic Messages rou
 }
 ```
 
-Model routing is automatic: IDs containing the `cc-format` marker use the Claude Code messages adapter even when they start with `gpt`; regular GPT/Codex IDs continue to use Responses Lite. You can explicitly force a route with `api: "anthropic-messages"` or `api: "openai-codex-responses"`.
+Model routing is automatic: IDs containing the `cc-format` marker use the Claude Code messages adapter even when they start with `gpt` or `gemini`; ordinary GPT/Codex IDs continue to use Responses Lite and regular `gemini-*` IDs use native Gemini GenerateContent. You can explicitly force a route with `api: "anthropic-messages"` or `api: "openai-codex-responses"`.
+
+For Gemini `*-cc-format` models, AnyRouter serves the Anthropic/Claude Code
+wire protocol despite the Gemini model name. Pi keeps Anthropic signed thinking
+as a native `thinkingSignature` on the assistant message and sends it back as a
+signed `thinking` block before `tool_use` on the next turn. This avoids putting
+the opaque signature into the tool-call ID (a DSH-specific workaround for a
+string-only internal tool-call block).
 
 ### Gemini models
 

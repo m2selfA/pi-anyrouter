@@ -29,10 +29,12 @@ import {
 } from "./retry.js";
 import { iterateSseEvents } from "./sse.js";
 import type { GeminiMode, Json, OutputEventSink, RetryConfig } from "./types.js";
-import { resetOutputState } from "./utils.js";
+import { isClaudeCodeFormatModel, resetOutputState } from "./utils.js";
 
 export function isGeminiModel(modelId: string, configuredApi?: string) {
-  return configuredApi ? configuredApi === "google-generative-ai" : /^gemini-/i.test(modelId);
+  // Explicit API selection wins. Otherwise a `cc-format` marker identifies
+  // the Claude Code wire protocol even when the model id starts with gemini-.
+  return configuredApi ? configuredApi === "google-generative-ai" : /^gemini-/i.test(modelId) && !isClaudeCodeFormatModel(modelId);
 }
 
 function getGeminiUrl(baseUrl: string, modelId: string, mode: GeminiMode) {
