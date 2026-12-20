@@ -103,6 +103,32 @@ export function convertMessages(messages: Message[], modelId?: string, modelIden
     pendingToolCallIds = new Set<string>();
     answeredToolCallIds = new Set<string>();
   };
+  const appendUserContent = (content: string | any[]) => {
+    const prev = params[params.length - 1];
+    const prevHasToolResult = prev?.role === "user" && Array.isArray(prev.content) && prev.content.some((block: any) => block.type === "tool_result");
+    // Merge adjacent plain-user turns (such as user prompt + injected custom_message)
+    // with a blank-line separator so Anthropic->GenAI bridges do not concatenate text directly.
+    if (prev?.role === "user" && !prevHasToolResult) {
+      if (typeof prev.content === "string" && typeof content === "string") {
+        prev.content = `${prev.content}\n\n${content}`;
+        return;
+      }
+      const prevBlocks = typeof prev.content === "string" ? [{ type: "text", text: prev.content }] : prev.content;
+      const curBlocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
+      const merged = [...prevBlocks];
+      for (const block of curBlocks) {
+        const tail = merged[merged.length - 1];
+        if (tail?.type === "text" && block?.type === "text") {
+          tail.text = `${tail.text}\n\n${block.text}`;
+        } else {
+          merged.push(block);
+        }
+      }
+      prev.content = merged.length === 1 && merged[0].type === "text" ? merged[0].text : merged;
+      return;
+    }
+    params.push({ role: "user", content });
+  };
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
@@ -110,16 +136,20 @@ export function convertMessages(messages: Message[], modelId?: string, modelIden
       closePendingToolCalls();
       if (typeof msg.content === "string") {
         const text = sanitizeText(msg.content);
-        if (text.trim()) params.push({ role: "user", content: text });
+        if (text.trim()) appendUserContent(text);
       } else {
-        const blocks = msg.content.map((item) =>
-          item.type === "text"
-            ? { type: "text", text: sanitizeText(item.text) }
-            : { type: "image", source: { type: "base64", media_type: item.mimeType, data: item.data } },
-        );
+        const blocks: any[] = [];
+        for (const item of msg.content) {
+          if (item.type === "text") {
+            const text = sanitizeText(item.text);
+            if (text.trim().length > 0) blocks.push({ type: "text", text });
+          } else {
+            blocks.push({ type: "image", source: { type: "base64", media_type: item.mimeType, data: item.data } });
+          }
+        }
         if (blocks.length > 0) {
           const content = blocks.length === 1 && blocks[0].type === "text" ? blocks[0].text : blocks;
-          params.push({ role: "user", content });
+          appendUserContent(content);
         }
       }
       continue;
@@ -176,7 +206,7 @@ export function convertMessages(messages: Message[], modelId?: string, modelIden
           const wireId = CLAUDE_TOOL_ID_PATTERN.test(block.id) ? block.id : normalizeClaudeToolCallId(block.id);
           toolCallIdMap.set(block.id, wireId);
           wireToolCallIds.push(wireId);
-          blocks.push({ type: "tool_use", id: wireId, name: toClaudeCodeName(block.name), input: block.arguments });
+          blocks.push({ type: "tool_use", id: wireId, name: toClaudeCodeName(block.name), input: block.arguments ?? {} });
         }
       }
       if (blocks.length > 0) {
@@ -242,15 +272,22 @@ const FALLBACK_CLAUDE_CODE_TOOLS = [
 ] as const;
 
 export function convertTools(tools: Tool[]) {
-  return tools.map((tool) => ({
-    name: toClaudeCodeName(tool.name),
-    description: tool.description,
-    input_schema: {
-      type: "object",
-      properties: (tool.parameters as any).properties || {},
-      required: (tool.parameters as any).required || [],
-    },
-  }));
+  return tools.map((tool) => {
+    const schema = ((tool.parameters as Json | undefined) ?? {}) as Json;
+    return {
+      name: toClaudeCodeName(tool.name),
+      description: tool.description,
+      input_schema: {
+        type: "object",
+        properties: schema.properties || {},
+        required: schema.required || [],
+        ...(schema.additionalProperties === undefined ? {} : { additionalProperties: schema.additionalProperties }),
+        ...(schema.$schema === undefined ? {} : { $schema: schema.$schema }),
+        ...(schema.$defs === undefined ? {} : { $defs: schema.$defs }),
+        ...(schema.definitions === undefined ? {} : { definitions: schema.definitions }),
+      },
+    };
+  });
 }
 
 // Gemini cc-format must not receive synthetic tools: an unavailable fallback can
@@ -316,7 +353,7 @@ export function createClaudeCodeSystem(systemPrompt: string) {
 
 // ── SSE payload processing ──────────────────────────────────────────────────
 
-export function applyJsonResponseToOutput(response: any, output: AssistantMessage, stream: OutputEventSink, model: Model<Api>) {
+export function applyJsonResponseToOutput(response: any, output: AssistantMessage, stream: OutputEventSink, model: Model<Api>, tools?: Tool[]) {
   updateUsageFromAnthropic(output, response?.usage || {}, model);
   output.stopReason = mapStopReason(response?.stop_reason || "end_turn");
 
@@ -337,7 +374,7 @@ export function applyJsonResponseToOutput(response: any, output: AssistantMessag
       if (block.thinking) stream.push({ type: "thinking_delta", contentIndex, delta: String(block.thinking), partial: output });
       stream.push({ type: "thinking_end", contentIndex, content: String(block.thinking || ""), partial: output });
     } else if (block?.type === "tool_use") {
-      const toolCall = { type: "toolCall" as const, id: block.id, name: fromClaudeCodeName(block.name), arguments: block.input || {} };
+      const toolCall = { type: "toolCall" as const, id: block.id, name: fromClaudeCodeName(block.name, tools), arguments: block.input || {} };
       output.content.push(toolCall as any);
       const contentIndex = output.content.length - 1;
       stream.push({ type: "toolcall_start", contentIndex, partial: output });
@@ -347,7 +384,14 @@ export function applyJsonResponseToOutput(response: any, output: AssistantMessag
   }
 }
 
-function applySsePayloadEvent(payload: any, output: AssistantMessage, stream: OutputEventSink, model: Model<Api>, blockIndexByEventIndex: Map<number, number>) {
+function applySsePayloadEvent(
+  payload: any,
+  output: AssistantMessage,
+  stream: OutputEventSink,
+  model: Model<Api>,
+  blockIndexByEventIndex: Map<number, number>,
+  tools?: Tool[],
+) {
   if (!payload?.type || payload.type === "ping" || payload.type === "message_stop") return;
 
   if (payload.type === "error") {
@@ -386,7 +430,7 @@ function applySsePayloadEvent(payload: any, output: AssistantMessage, stream: Ou
       const toolCall = {
         type: "toolCall" as const,
         id: block.id,
-        name: fromClaudeCodeName(block.name),
+        name: fromClaudeCodeName(block.name, tools),
         arguments: (block.input as Json) || {},
         partialJson: "",
         eventIndex: payload.index,
@@ -470,7 +514,7 @@ function applySsePayloadEvent(payload: any, output: AssistantMessage, stream: Ou
 
 // ── Stream consumption ──────────────────────────────────────────────────────
 
-async function consumeCcStream(response: Response, output: AssistantMessage, stream: OutputEventSink, model: Model<Api>) {
+async function consumeCcStream(response: Response, output: AssistantMessage, stream: OutputEventSink, model: Model<Api>, tools?: Tool[]) {
   if (!response.body) throw new Error("stream response body missing");
   const blockIndexByEventIndex = new Map<number, number>();
   let terminal = false;
@@ -485,7 +529,7 @@ async function consumeCcStream(response: Response, output: AssistantMessage, str
     const payload = tryParseJson(data);
     if (!payload) throw new Error(`invalid SSE payload: ${data.slice(0, 200)}`);
     if (payload.type === "message_stop") terminal = true;
-    applySsePayloadEvent(payload, output, stream, model, blockIndexByEventIndex);
+    applySsePayloadEvent(payload, output, stream, model, blockIndexByEventIndex, tools);
   }
   if (!terminal) throw new RetryableRequestError("Stream ended before a terminal event");
   if (blockIndexByEventIndex.size > 0) throw new Error("Stream ended inside a content block");
@@ -504,6 +548,7 @@ export async function tryStreamAnyRouterCc(
   sessionId: string,
   options?: SimpleStreamOptions,
   retry: RetryConfig = resolveRetryConfig(),
+  tools?: Tool[],
 ) {
   return withRequestRetries(
     retry,
@@ -541,7 +586,7 @@ export async function tryStreamAnyRouterCc(
           await options.onResponse({ status: response.status, headers: Object.fromEntries(response.headers.entries()) }, model);
         }
 
-        const resp = await consumeCcStream(response, output, stream, model);
+        const resp = await consumeCcStream(response, output, stream, model, tools);
         writeDebugFile("response", model.id, resp.headers.get("x-oneapi-request-id") || undefined, {
           status: resp.status,
           statusText: resp.statusText,

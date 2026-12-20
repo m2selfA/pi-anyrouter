@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+
 import { convertMessages, ensureClaudeCodeTools, getClaudeCodeHeaders, tryStreamAnyRouterCc } from "../src/claude-code.js";
-import { iterateSseEvents } from "../src/sse.js";
-import { isCodexModel } from "../src/utils.js";
+import { buildCodexRequestBody } from "../src/codex.js";
 import { isGeminiModel } from "../src/gemini.js";
+import { iterateSseEvents } from "../src/sse.js";
+import { collapseTranscriptContext, fromClaudeCodeName, isCodexModel } from "../src/utils.js";
 
 test("normalizes a plain user message as Claude Code does", () => {
   assert.deepEqual(convertMessages([{ role: "user", content: "hello" }] as any), [{ role: "user", content: "hello" }]);
@@ -210,10 +212,7 @@ test("skips errored assistant messages and orphan tool results without a matchin
     { role: "user", content: "try again" },
   ] as any, "gemini-4-neon-cc-format", { provider: "anyrouter", api: "anyrouter-messages" });
 
-  assert.deepEqual(messages, [
-    { role: "user", content: "hello" },
-    { role: "user", content: "try again" },
-  ]);
+  assert.deepEqual(messages, [{ role: "user", content: "hello\n\ntry again" }]);
 });
 
 test("Gemini cc-format never invents tools absent from the Pi runtime", () => {
@@ -278,6 +277,83 @@ test("accepts the compatible [DONE] terminal without leaving an open content blo
 
   assert.equal(output.content[0].text, "stable");
   assert.ok(events.some((event) => event.type === "text_end"));
+});
+
+test("merges adjacent plain user turns so custom messages do not fuse onto user text", () => {
+  const messages = convertMessages([
+    { role: "user", content: "hi" },
+    { role: "user", content: [{ type: "text", text: "Proxy contract: these names are captured tools." }] },
+  ] as any, "gemini-4-neon-cc-format");
+
+  assert.deepEqual(messages, [
+    { role: "user", content: "hi\n\nProxy contract: these names are captured tools." },
+  ]);
+});
+
+test("preserves strict JSON schema constraints and resolves extension tool names case-insensitively", () => {
+  const tools = [
+    {
+      name: "fabric_exec",
+      description: "Execute TypeScript",
+      parameters: {
+        type: "object",
+        properties: { code: { type: "string" } },
+        required: ["code"],
+        additionalProperties: false,
+        $defs: { Payload: { type: "string" } },
+      },
+    },
+    {
+      name: "MyCustomTool",
+      description: "Mixed-case custom tool",
+      parameters: { type: "object", properties: {} },
+    },
+  ] as any;
+  const converted = ensureClaudeCodeTools(tools, "gemini-4-neon-cc-format");
+  assert.equal(converted[0].name, "Fabric_exec");
+  assert.equal(converted[0].input_schema.additionalProperties, false);
+  assert.deepEqual(converted[0].input_schema.$defs, { Payload: { type: "string" } });
+  assert.equal(fromClaudeCodeName("Fabric_exec", tools), "fabric_exec");
+  assert.equal(fromClaudeCodeName("MyCustomTool", tools), "MyCustomTool");
+});
+
+test("collapses Pi 1.x transcript system messages and tool deltas for both Claude Code and Codex", () => {
+  const transcriptContext: any = {
+    messages: [
+      {
+        role: "system",
+        content: "Base prompt",
+        sections: { env: "Windows", extra: "drop me" },
+        toolsAdded: [
+          { name: "read", description: "Read", parameters: { type: "object", properties: {} } },
+          { name: "fabric_exec", description: "Fabric", parameters: { type: "object", properties: { code: { type: "string" } }, required: ["code"], additionalProperties: false } },
+        ],
+      },
+      {
+        role: "system",
+        content: "",
+        sections: { extra: null, skills: "Skills loaded" },
+        toolsRemoved: [{ name: "read" }],
+      },
+      { role: "user", content: "hi" },
+    ],
+  };
+
+  const collapsed = collapseTranscriptContext(transcriptContext);
+  assert.equal(collapsed.systemPrompt, "Base prompt\n\nWindows\n\nSkills loaded");
+  assert.deepEqual(collapsed.tools?.map((t) => t.name), ["fabric_exec"]);
+  assert.deepEqual(collapsed.messages, [{ role: "user", content: "hi" }]);
+
+  const codexBody = buildCodexRequestBody(
+    { id: "gpt-5.6-sol", maxTokens: 1024 } as any,
+    transcriptContext,
+    undefined,
+    "session-codex",
+    { clientMetadata: {} } as any,
+  );
+  assert.equal(codexBody.input[0].role, "developer");
+  assert.match(codexBody.input[0].content[0].text, /Skills loaded/);
+  assert.deepEqual(codexBody.tools.map((t: any) => t.name), ["fabric_exec"]);
 });
 
 test("decodes fragmented UTF-8 SSE frames, multiline data, and an unterminated tail", async () => {

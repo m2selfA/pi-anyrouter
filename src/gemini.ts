@@ -1,15 +1,5 @@
 import { randomUUID } from "node:crypto";
-import {
-  type Api,
-  type AssistantMessage,
-  type Context,
-  calculateCost,
-  contentText,
-  type Model,
-  type SimpleStreamOptions,
-  type TextContent,
-  type Tool,
-} from "@earendil-works/pi-ai";
+import { type Api, type AssistantMessage, type Context, calculateCost, type Model, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import {
   convertMessages,
   convertTools,
@@ -29,7 +19,7 @@ import {
 } from "./retry.js";
 import { iterateSseEvents } from "./sse.js";
 import type { GeminiMode, Json, OutputEventSink, RetryConfig } from "./types.js";
-import { isClaudeCodeFormatModel, resetOutputState } from "./utils.js";
+import { collapseTranscriptContext, isClaudeCodeFormatModel, resetOutputState } from "./utils.js";
 
 export function isGeminiModel(modelId: string, configuredApi?: string) {
   // Explicit API selection wins. Otherwise a `cc-format` marker identifies
@@ -47,39 +37,8 @@ function getGeminiUrl(baseUrl: string, modelId: string, mode: GeminiMode) {
   return url.toString();
 }
 
-type SystemDelta = {
-  role: "system";
-  content: string | TextContent[];
-  sections?: Record<string, string | null>;
-  toolsAdded?: Tool[];
-  toolsRemoved?: { name: string }[];
-};
-
-function collapseGeminiContext(context: Context): Context {
-  // Pi 1.x carries system text and tool deltas in the transcript; older Pi passes flat fields.
-  const messages: Context["messages"] = [];
-  const prompt = context.systemPrompt ? [context.systemPrompt] : [];
-  const sections = new Map<string, string>();
-  const tools = new Map(context.tools?.map((tool) => [tool.name, tool]));
-  for (const message of context.messages as (Context["messages"][number] | SystemDelta)[]) {
-    if (message.role !== "system") {
-      messages.push(message);
-      continue;
-    }
-    const text = contentText(message.content);
-    if (text) prompt.push(text);
-    for (const [name, section] of Object.entries(message.sections ?? {})) {
-      if (section === null) sections.delete(name);
-      else sections.set(name, section);
-    }
-    for (const { name } of message.toolsRemoved ?? []) tools.delete(name);
-    for (const tool of message.toolsAdded ?? []) tools.set(tool.name, tool);
-  }
-  return { messages, systemPrompt: [...prompt, ...sections.values()].filter(Boolean).join("\n\n"), tools: [...tools.values()] };
-}
-
 function buildBody(model: Model<Api>, context: Context, options?: SimpleStreamOptions): Json {
-  const { messages, systemPrompt, tools } = collapseGeminiContext(context);
+  const { messages, systemPrompt, tools } = collapseTranscriptContext(context);
   const generationConfig: Json = { maxOutputTokens: options?.maxTokens ?? model.maxTokens };
   if (options?.temperature !== undefined) generationConfig.temperature = options.temperature;
   if (model.reasoning && options?.reasoning) {

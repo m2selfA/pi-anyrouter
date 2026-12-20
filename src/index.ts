@@ -27,7 +27,7 @@ import { createProgressReporter } from "./progress.js";
 import { observeResponseOutput, withRequestProgress } from "./request-progress.js";
 import { UnsupportedStreamResponseError } from "./retry.js";
 import { API_ID, CONFIG_PATH, type Json, type LoadedProvider, type LoadedProviderAccount, PROVIDER_NAME } from "./types.js";
-import { createEmptyUsage, getStreamMode, isCodexModel, mapReasoningEffort, resetOutputState } from "./utils.js";
+import { collapseTranscriptContext, createEmptyUsage, getStreamMode, isCodexModel, mapReasoningEffort, resetOutputState } from "./utils.js";
 import { createWaitBudget } from "./wait-budget.js";
 
 function streamAnyRouterCc(
@@ -72,13 +72,14 @@ function streamAnyRouterCc(
               const apiKey = options?.apiKey || account.apiKey;
               const sessionId = options?.sessionId || randomUUID();
 
+              const resolvedContext = collapseTranscriptContext(context);
               const configuredModel = source.models.find((item) => item.id === model.id);
               if (isGeminiModel(model.id, configuredModel?.api)) {
                 await tryStreamAnyRouterGemini(
                   account.baseUrl,
                   apiKey,
                   model,
-                  context,
+                  resolvedContext,
                   output,
                   stream,
                   requestOptions,
@@ -92,7 +93,7 @@ function streamAnyRouterCc(
               if (isCodexModel(model.id, configuredModel?.api)) {
                 const turnId = randomUUID();
                 const metadata = createCodexMetadata(sessionId, turnId);
-                let codexBody: Json = buildCodexRequestBody(model, context, options, sessionId, metadata);
+                let codexBody: Json = buildCodexRequestBody(model, resolvedContext, options, sessionId, metadata);
                 if (options?.onPayload) {
                   const replaced = await options.onPayload(codexBody, model);
                   if (replaced !== undefined) codexBody = replaced as Json;
@@ -119,16 +120,16 @@ function streamAnyRouterCc(
               const url = `${account.baseUrl.replace(/\/$/, "")}/v1/messages?beta=true`;
               let requestBody: Json = {
                 model: model.id,
-                messages: convertMessages(context.messages, model.id, { provider: model.provider, api: model.api }),
+                messages: convertMessages(resolvedContext.messages, model.id, { provider: model.provider, api: model.api }),
                 max_tokens: options?.maxTokens || model.maxTokens || 32000,
                 stream: false,
                 metadata: createClaudeCodeMetadata(sessionId),
-                system: createClaudeCodeSystem(context.systemPrompt || "You are an expert coding assistant operating inside pi."),
+                system: createClaudeCodeSystem(resolvedContext.systemPrompt || "You are an expert coding assistant operating inside pi."),
                 context_management: {
                   edits: [{ type: "clear_thinking_20251015", keep: "all" }],
                 },
               };
-              requestBody.tools = ensureClaudeCodeTools(context.tools, model.id);
+              requestBody.tools = ensureClaudeCodeTools(resolvedContext.tools, model.id);
               if (options?.reasoning && model.reasoning) {
                 requestBody.thinking = { type: "adaptive", display: "omitted" };
                 requestBody.output_config = { effort: mapReasoningEffort(options.reasoning) };
@@ -143,7 +144,7 @@ function streamAnyRouterCc(
               const streamMode = getStreamMode();
               if (streamMode !== "off") {
                 try {
-                  await tryStreamAnyRouterCc(url, requestBody, apiKey, model, output, stream, sessionId, requestOptions, source.retry);
+                  await tryStreamAnyRouterCc(url, requestBody, apiKey, model, output, stream, sessionId, requestOptions, source.retry, resolvedContext.tools);
                   if (options?.signal?.aborted) throw new Error("Request was aborted");
                   stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse" | "deferred", message: output });
                   stream.end();
@@ -166,7 +167,7 @@ function streamAnyRouterCc(
               }
 
               const response = await postJson(url, requestBody, apiKey, model.id, sessionId, model, requestOptions, source.retry);
-              applyJsonResponseToOutput(response, output, stream, model);
+              applyJsonResponseToOutput(response, output, stream, model, resolvedContext.tools);
               stream.push({ type: "done", reason: output.stopReason as "stop" | "length" | "toolUse" | "deferred", message: output });
               stream.end();
             });

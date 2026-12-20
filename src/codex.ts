@@ -23,7 +23,7 @@ import {
 } from "./retry.js";
 import { iterateSseEvents } from "./sse.js";
 import { CODEX_INSTALLATION_ID, CODEX_VERSION, type Json, type OutputEventSink, type RetryConfig } from "./types.js";
-import { extractRequestId, mapReasoningEffort, resetOutputState, sanitizeText, tryParseJson } from "./utils.js";
+import { collapseTranscriptContext, extractRequestId, mapReasoningEffort, resetOutputState, sanitizeText, tryParseJson } from "./utils.js";
 
 // ── URL ─────────────────────────────────────────────────────────────────────
 
@@ -37,16 +37,17 @@ export function getCodexResponsesUrl(baseUrl: string) {
 // ── Message / tool conversion ───────────────────────────────────────────────
 
 export function convertCodexMessages(context: Context) {
+  const resolved = collapseTranscriptContext(context);
   const input: any[] = [];
-  if (context.systemPrompt) {
+  if (resolved.systemPrompt) {
     input.push({
       type: "message",
       role: "developer",
-      content: [{ type: "input_text", text: sanitizeText(context.systemPrompt) }],
+      content: [{ type: "input_text", text: sanitizeText(resolved.systemPrompt) }],
     });
   }
 
-  for (const msg of context.messages) {
+  for (const msg of resolved.messages) {
     if (msg.role === "user") {
       if (typeof msg.content === "string") {
         if (msg.content.trim()) {
@@ -172,9 +173,10 @@ export function buildCodexRequestBody(
   sessionId: string,
   metadata: ReturnType<typeof createCodexMetadata>,
 ) {
+  const resolved = collapseTranscriptContext(context);
   const body: Json = {
     model: model.id,
-    input: convertCodexMessages(context),
+    input: convertCodexMessages(resolved),
     tool_choice: "auto",
     parallel_tool_calls: false,
     reasoning: {
@@ -189,7 +191,7 @@ export function buildCodexRequestBody(
     prompt_cache_key: sessionId,
     client_metadata: metadata.clientMetadata,
   };
-  if (context.tools?.length) body.tools = convertCodexTools(context.tools);
+  if (resolved.tools?.length) body.tools = convertCodexTools(resolved.tools);
   return body;
 }
 
