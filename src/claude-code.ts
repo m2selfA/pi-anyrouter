@@ -61,11 +61,53 @@ function convertContentBlocks(content: (TextContent | ImageContent)[]) {
   return blocks;
 }
 
-export function convertMessages(messages: Message[]) {
+export type ModelIdentity = { provider?: string; api?: string };
+
+const CLAUDE_TOOL_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function normalizeClaudeToolCallId(id: string) {
+  return String(id)
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .slice(0, 64);
+}
+
+function isSameModelAssistant(msg: Message, modelId?: string, identity?: ModelIdentity) {
+  const m = msg as any;
+  const hasIdentity = m.provider !== undefined || m.api !== undefined || m.model !== undefined;
+  if (!modelId || !hasIdentity) return true;
+  if (m.model !== undefined && m.model !== modelId) return false;
+  if (identity?.provider !== undefined && m.provider !== identity.provider) return false;
+  if (identity?.api !== undefined && m.api !== identity.api) return false;
+  return true;
+}
+
+export function convertMessages(messages: Message[], modelId?: string, modelIdentity?: ModelIdentity) {
+  const geminiCcFormat = /^gemini-.*-cc-format$/i.test(modelId ?? "");
   const params: any[] = [];
+  // Tool calls whose wire ids were rewritten (foreign-provider ids, or ids that
+  // violate Claude's id shape) must be matched to their tool results.
+  const toolCallIdMap = new Map<string, string>();
+  // Orphaned tool calls are left behind by interrupted or aborted runs. The
+  // Anthropic wire contract requires one tool_result per tool_use; Pi's own
+  // providers use transformMessages to add the same placeholder results.
+  let pendingToolCallIds = new Set<string>();
+  let answeredToolCallIds = new Set<string>();
+  const closePendingToolCalls = () => {
+    const missing = [...pendingToolCallIds].filter((id) => !answeredToolCallIds.has(id));
+    if (missing.length > 0) {
+      params.push({
+        role: "user",
+        content: missing.map((id) => ({ type: "tool_result", tool_use_id: id, content: "No result provided", is_error: true })),
+      });
+    }
+    pendingToolCallIds = new Set<string>();
+    answeredToolCallIds = new Set<string>();
+  };
+
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
     if (msg.role === "user") {
+      closePendingToolCalls();
       if (typeof msg.content === "string") {
         const text = sanitizeText(msg.content);
         if (text.trim()) params.push({ role: "user", content: text });
@@ -84,31 +126,76 @@ export function convertMessages(messages: Message[]) {
     }
 
     if (msg.role === "assistant") {
+      closePendingToolCalls();
+      const stopReason = (msg as any).stopReason;
+      if (stopReason === "error" || stopReason === "aborted") continue;
+      const sameModel = isSameModelAssistant(msg, modelId, modelIdentity);
       const blocks: any[] = [];
+      const wireToolCallIds: string[] = [];
+      let pendingGeminiSignature: string | undefined;
+      let pendingGeminiThinkingIndex: number | undefined;
       for (const block of msg.content) {
-        if (block.type === "text" && block.text.trim()) blocks.push({ type: "text", text: sanitizeText(block.text) });
-        else if (block.type === "thinking") {
+        if (block.type === "text" && block.text.trim()) {
+          blocks.push({ type: "text", text: geminiCcFormat ? block.text : sanitizeText(block.text) });
+        } else if (block.type === "thinking") {
+          // Thinking signatures and encrypted reasoning are provider/model
+          // scoped. Pi's built-in providers drop foreign thinking blocks before
+          // replay; replaying them here sends OpenAI reasoning JSON (or another
+          // provider's signature) into the Gemini signed-thinking envelope and
+          // leaks foreign reasoning text as visible assistant history.
+          if (!sameModel) continue;
           const signature = (block as ThinkingContent).thinkingSignature;
-          // Gemini *-cc-format requires signed thinking to be replayed exactly
-          // before the tool_use it authorized. Keep even an empty signed block:
-          // dropping it makes the following tool turn fail signature validation.
-          if (signature) {
+          if (geminiCcFormat) {
+            // Match DSH: text-only Gemini turns are ordinary history, not signed
+            // tool turns. Rehydrate just the latest pending signature onto the
+            // final reasoning block before a tool_use. This avoids replaying a
+            // signed turn after its text/layout has been transformed upstream.
+            if (signature) {
+              pendingGeminiSignature = signature;
+              pendingGeminiThinkingIndex = blocks.length;
+            }
+            if (block.thinking.trim()) blocks.push({ type: "text", text: block.thinking });
+          } else if (signature) {
             blocks.push({ type: "thinking", thinking: sanitizeText(block.thinking), signature });
           } else if (block.thinking.trim()) {
             blocks.push({ type: "text", text: sanitizeText(block.thinking) });
           }
         } else if (block.type === "toolCall") {
-          blocks.push({ type: "tool_use", id: block.id, name: toClaudeCodeName(block.name), input: block.arguments });
+          if (geminiCcFormat && pendingGeminiSignature) {
+            const existing = pendingGeminiThinkingIndex === undefined ? undefined : blocks[pendingGeminiThinkingIndex];
+            const signedThinking = {
+              type: "thinking",
+              thinking: existing?.type === "text" ? existing.text : "",
+              signature: pendingGeminiSignature,
+            };
+            if (pendingGeminiThinkingIndex === undefined) blocks.push(signedThinking);
+            else blocks[pendingGeminiThinkingIndex] = signedThinking;
+          }
+          pendingGeminiSignature = undefined;
+          pendingGeminiThinkingIndex = undefined;
+          const wireId = CLAUDE_TOOL_ID_PATTERN.test(block.id) ? block.id : normalizeClaudeToolCallId(block.id);
+          toolCallIdMap.set(block.id, wireId);
+          wireToolCallIds.push(wireId);
+          blocks.push({ type: "tool_use", id: wireId, name: toClaudeCodeName(block.name), input: block.arguments });
         }
       }
-      if (blocks.length > 0) params.push({ role: "assistant", content: blocks });
+      if (blocks.length > 0) {
+        params.push({ role: "assistant", content: blocks });
+        pendingToolCallIds = new Set(wireToolCallIds);
+      }
       continue;
     }
 
     if (msg.role === "toolResult") {
       const toolResults: any[] = [];
       const pushToolResult = (toolMsg: ToolResultMessage) => {
-        toolResults.push({ type: "tool_result", tool_use_id: toolMsg.toolCallId, content: convertContentBlocks(toolMsg.content), is_error: toolMsg.isError });
+        // A result whose call was never sent (for example because the matching
+        // aborted/errored assistant message was skipped) is an orphan tool_result
+        // that the Anthropic wire contract rejects.
+        if (!toolCallIdMap.has(toolMsg.toolCallId)) return;
+        const wireId = toolCallIdMap.get(toolMsg.toolCallId) ?? toolMsg.toolCallId;
+        answeredToolCallIds.add(wireId);
+        toolResults.push({ type: "tool_result", tool_use_id: wireId, content: convertContentBlocks(toolMsg.content), is_error: toolMsg.isError });
       };
       pushToolResult(msg as ToolResultMessage);
       let j = i + 1;
@@ -117,9 +204,10 @@ export function convertMessages(messages: Message[]) {
         j++;
       }
       i = j - 1;
-      params.push({ role: "user", content: toolResults });
+      if (toolResults.length > 0) params.push({ role: "user", content: toolResults });
     }
   }
+  closePendingToolCalls();
 
   if (params.length > 0) {
     const last = params[params.length - 1];
@@ -150,11 +238,7 @@ const FALLBACK_CLAUDE_CODE_TOOLS = [
       required: ["path", "oldText", "newText"],
     },
   },
-  {
-    name: "Bash",
-    description: "Run a shell command.",
-    input_schema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
-  },
+  { name: "Bash", description: "Run a shell command.", input_schema: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } },
 ] as const;
 
 export function convertTools(tools: Tool[]) {
@@ -169,11 +253,13 @@ export function convertTools(tools: Tool[]) {
   }));
 }
 
-// AnyRouter's Claude Code route returns 429/520 for requests with fewer than
-// four Claude-style tools. Keep the fallback only for sparse/non-tool pi calls;
-// real pi tools are preserved and supplemented only until the route minimum.
-export function ensureClaudeCodeTools(tools?: Tool[]) {
-  const converted = tools?.length ? convertTools(tools) : [];
+// Gemini cc-format must not receive synthetic tools: an unavailable fallback can
+// be selected, then its failed tool turn contaminates signed Gemini history.
+// Other Claude Code routes retain the established four-tool compatibility floor.
+export function ensureClaudeCodeTools(tools?: Tool[], modelId?: string) {
+  const converted = convertTools(tools ?? []);
+  if (/^gemini-.*-cc-format$/i.test(modelId ?? "")) return converted;
+
   const names = new Set(converted.map((tool) => tool.name));
   for (const fallback of FALLBACK_CLAUDE_CODE_TOOLS) {
     if (converted.length >= FALLBACK_CLAUDE_CODE_TOOLS.length) break;
@@ -187,10 +273,10 @@ export function ensureClaudeCodeTools(tools?: Tool[]) {
 
 // ── Headers / metadata ──────────────────────────────────────────────────────
 
-export function getClaudeCodeHeaders(apiKey: string, retryCount = 0, sessionId: string) {
+export function getClaudeCodeHeaders(apiKey: string, retryCount = 0, sessionId: string, accept = "application/json") {
   return {
     "content-type": "application/json",
-    accept: "application/json",
+    accept,
     authorization: `Bearer ${apiKey}`,
     "x-api-key": apiKey,
     "anthropic-version": "2023-06-01",
@@ -389,13 +475,20 @@ async function consumeCcStream(response: Response, output: AssistantMessage, str
   const blockIndexByEventIndex = new Map<number, number>();
   let terminal = false;
   for await (const { data } of iterateSseEvents(response.body)) {
-    if (data === "[DONE]") continue;
+    // Some Anthropic-compatible gateways terminate SSE with OpenAI's sentinel
+    // instead of the native message_stop event. Treat it as terminal, but still
+    // reject a stream that ended in the middle of a content block.
+    if (data === "[DONE]") {
+      terminal = true;
+      continue;
+    }
     const payload = tryParseJson(data);
     if (!payload) throw new Error(`invalid SSE payload: ${data.slice(0, 200)}`);
     if (payload.type === "message_stop") terminal = true;
     applySsePayloadEvent(payload, output, stream, model, blockIndexByEventIndex);
   }
-  if (!terminal) throw new RetryableRequestError("Stream ended before message_stop");
+  if (!terminal) throw new RetryableRequestError("Stream ended before a terminal event");
+  if (blockIndexByEventIndex.size > 0) throw new Error("Stream ended inside a content block");
   return response;
 }
 
@@ -416,7 +509,7 @@ export async function tryStreamAnyRouterCc(
     retry,
     async (attempt) => {
       const requestBody = { ...body, stream: true };
-      const headers = getClaudeCodeHeaders(apiKey, attempt, sessionId);
+      const headers = getClaudeCodeHeaders(apiKey, attempt, sessionId, "text/event-stream");
       writeDebugFile("request", model.id, undefined, { url, headers: redactHeaders(headers), body: requestBody, transport: "sse" });
 
       const response = await fetchForRetry(url, { method: "POST", signal: options?.signal, headers, body: JSON.stringify(requestBody) });

@@ -119,7 +119,7 @@ function streamAnyRouterCc(
               const url = `${account.baseUrl.replace(/\/$/, "")}/v1/messages?beta=true`;
               let requestBody: Json = {
                 model: model.id,
-                messages: convertMessages(context.messages),
+                messages: convertMessages(context.messages, model.id, { provider: model.provider, api: model.api }),
                 max_tokens: options?.maxTokens || model.maxTokens || 32000,
                 stream: false,
                 metadata: createClaudeCodeMetadata(sessionId),
@@ -128,7 +128,7 @@ function streamAnyRouterCc(
                   edits: [{ type: "clear_thinking_20251015", keep: "all" }],
                 },
               };
-              requestBody.tools = ensureClaudeCodeTools(context.tools);
+              requestBody.tools = ensureClaudeCodeTools(context.tools, model.id);
               if (options?.reasoning && model.reasoning) {
                 requestBody.thinking = { type: "adaptive", display: "omitted" };
                 requestBody.output_config = { effort: mapReasoningEffort(options.reasoning) };

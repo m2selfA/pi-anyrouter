@@ -33,8 +33,9 @@ This package selects an adapter by model family:
   `gpt-6-astra-cc-format` and `gemini-*-cc-format`) use
   `POST /v1/messages?beta=true` with Claude Code headers, system blocks,
   metadata, and Anthropic SSE conversion. Gemini-named `cc-format` models are
-  routed by protocol marker before their `gemini-` prefix; their signed thinking
-  blocks are retained and replayed ahead of the corresponding tool call.
+  routed by protocol marker before their `gemini-` prefix. For Gemini
+  `cc-format`, thought signatures are replayed only on assistant turns that
+  contain tool calls; text-only reasoning is sent as ordinary assistant text.
 - Codex models use `POST /v1/responses` with the Codex Responses Lite headers/body shape and OpenAI Responses SSE conversion.
 - Model IDs starting with `gemini-` (case-insensitive) default to the [Google Generative AI API](https://ai.google.dev/api/generate-content): `POST /v1beta/models/<id>:generateContent` (JSON, default), or `:streamGenerateContent?alt=sse` when `geminiMode` is `"sse"`, with the selected AnyRouter key in `x-goog-api-key`.
 
@@ -46,7 +47,7 @@ This package selects an adapter by model family:
 - Converts tool names to Claude Code naming
 - Supports reasoning via `thinking` + `output_config`
 - Built-in request/response debug dump
-- Supplies a four-tool Claude Code compatibility floor for sparse Pi contexts (while preserving real Pi tools)
+- Gemini cc-format sends only tools actually exposed by the active Pi runtime (no synthetic tool declarations)
 - Retries transient upstream failures like HTTP 520/502/503/504 automatically
 - Shows proxy/retry waiting progress in the TUI status line, so a stalled request is visible before any text arrives
 - Keeps per-route failure details (phase, error code, elapsed time) in the terminal error
@@ -247,11 +248,21 @@ Add the GPT model exposed through AnyRouter's Claude Code/Anthropic Messages rou
 Model routing is automatic: IDs containing the `cc-format` marker use the Claude Code messages adapter even when they start with `gpt` or `gemini`; ordinary GPT/Codex IDs continue to use Responses Lite and regular `gemini-*` IDs use native Gemini GenerateContent. You can explicitly force a route with `api: "anthropic-messages"` or `api: "openai-codex-responses"`.
 
 For Gemini `*-cc-format` models, AnyRouter serves the Anthropic/Claude Code
-wire protocol despite the Gemini model name. Pi keeps Anthropic signed thinking
-as a native `thinkingSignature` on the assistant message and sends it back as a
-signed `thinking` block before `tool_use` on the next turn. This avoids putting
-the opaque signature into the tool-call ID (a DSH-specific workaround for a
-string-only internal tool-call block).
+wire protocol despite the Gemini model name. Pi preserves the latest thought
+signature immediately before each corresponding `tool_use`. For text-only
+assistant turns, thought blocks are replayed as ordinary text without their
+signature, matching DSH behavior and avoiding stale signed-part layout checks
+after history passes through other context processors. Signed thought/text bytes
+are not sanitized or rewritten on this route. Signatures remain in Pi's native
+`thinkingSignature` field rather than being copied into tool-call IDs.
+
+History from a different provider or model in the same Pi session (for example
+after switching between models) is converted the same way Pi's built-in
+providers convert it: foreign `thinkingSignature`/reasoning blocks are dropped
+instead of being replayed into the Gemini signed-thinking envelope, invalid
+tool-call IDs are normalized (and matched on their tool results), errored or
+aborted assistant messages are skipped, and orphaned tool calls receive
+synthetic `No result provided` error results before the next message.
 
 ### Gemini models
 
@@ -359,9 +370,11 @@ Default debug output directory:
 
 - `.pi/anyrouter-cc-debug/`
 
+For a response that unexpectedly refers to an earlier task, harness, or unavailable tool, first isolate session context before changing model/protocol settings. The adapter forwards the full Pi `context.messages` and `context.systemPrompt`. Gemini cc-format forwards only `context.tools` available in the active Pi process and never pads missing tool declarations; the other Claude Code route retains its compatibility floor. Compare the request dump's `messages`, `system`, and `tools` fields with the exact test you intended. A clean `--no-session` test separates a fresh prompt from carried conversation history. Debug dumps contain prompt text and conversation history; keep them local and redact them before sharing.
+
 Transient failures are retried according to the `retry` settings above. Each retry prints its number and delay to stderr; with debug enabled, a `phase: "retry"` record is also saved. Exhaustion returns a Pi error event with the final HTTP status and total attempts; it is not converted into a successful assistant text reply.
 
-Claude uses SSE by default (`PI_ANYROUTER_CC_STREAM_MODE=force`); Gemini defaults to JSON and uses `geminiMode` independently. AnyRouter's Claude Code route currently rejects sparse tool declarations; the adapter preserves configured Pi tools and adds compatibility schemas until four Claude-style tools are present. For troubleshooting, you can force old behavior with:
+Claude uses SSE by default (`PI_ANYROUTER_CC_STREAM_MODE=force`); Gemini defaults to JSON and uses `geminiMode` independently. Gemini cc-format forwards exactly the tools present in the active Pi runtime; it never pads missing tools. Other Claude Code routes retain the established four-tool compatibility floor. If the Gemini upstream rejects a sparse list, enable the needed tools in Pi rather than advertising synthetic fallbacks; a declared tool that Pi cannot execute creates a misleading capability and a failing tool turn. For troubleshooting, you can force old behavior with:
 
 ```bash
 PI_ANYROUTER_CC_STREAM_MODE=off pi --model anyrouter/claude-opus-4-8 -p "Reply with exactly OK"
